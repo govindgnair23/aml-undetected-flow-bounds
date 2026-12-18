@@ -13,6 +13,7 @@ See [`report.md`](report.md) for the results. Each witness plan, as dated transa
 | `model.py` | MILP models that bracket B: a relaxation for the upper bound, a restriction for the witness |
 | `engine.py` | Independent rule engine that replays a witness transaction by transaction |
 | `run.py` | Runs all segments and the sensitivity analyses, and writes `report.md` and `witness/` |
+| `lean/` | Lean pilot: machine-checked soundness and tightness for a toy library (see `lean/README.md`) |
 
 ```bash
 pip install -r requirements.txt

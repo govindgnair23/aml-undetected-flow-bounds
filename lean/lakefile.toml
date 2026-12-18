@@ -1,0 +1,5 @@
+name = "aml_pilot"
+defaultTargets = ["AmlPilot"]
+
+[[lean_lib]]
+name = "AmlPilot"
