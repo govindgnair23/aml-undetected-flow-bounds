@@ -1,22 +1,26 @@
-"""Bounds on B, the most a customer can send to high-risk jurisdictions in a year with no alert.
+"""Bounds on B, the most a customer can move in a year with no alert.
 
-The exact problem lives on a grid of 365 days: every rolling window ending on every day must
-stay quiet. Solving it directly is out of reach for MILP and CP-SAT solvers alike, so B is
+What "move" means is the objective: sent to high-risk jurisdictions (the default), sent out in
+total, received, deposited in cash, or passed through (see library.OBJECTIVES).
+
+The exact problem lives on a grid of 365 days: every rolling window ending on every run day of
+its rule must stay quiet. Solving it directly is out of reach for MILP and CP-SAT solvers alike, so B is
 bracketed by two easier MILPs (HiGHS) built from the same code:
 
 UPPER bound - a relaxation, on a coarse grid of periods:
   * month grid (12 periods) or block grid (the year cut at every week and month boundary);
-  * monthly rules and the envelope are exact; a rolling rule is checked only on unions of whole
-    periods: for monotone rules (amount_count) every union spanning at most W days, since it
-    lies inside a real window; for share and flow-through rules only unions spanning exactly
-    W days; daily limits are summed over each period;
+  * monthly rules and the envelope are exact; a rolling rule is checked, for each real window
+    (one per run day), only on the whole periods inside it: for monotone rules (amount_count)
+    any such union is enough, since the real window holds at least as much; for share and
+    flow-through rules only windows that are exactly a union of periods; daily limits are
+    summed over each period;
   * amounts are real numbers and strict inequalities become non-strict.
   Each step only removes constraints, so the optimum is >= B. HiGHS proves the month grid in
   seconds; the block grid is tighter but slower, so it is used when time allows.
 
 LOWER bound - a restriction, on slot days:
   * the adversary may transact only on a fixed set of evenly spaced slot days;
-  * every real window ending on every day of the year is checked exactly, and amounts stay
+  * every real window of every rule is checked exactly, and amounts stay
     MARGIN dollars clear of each threshold so the plan survives rounding to cents.
   The optimum is a concrete plan, replayed transaction by transaction by engine.py: B >= it.
 
@@ -29,13 +33,19 @@ threshold X over n transactions is evaded iff the period total is at most X*n.
 import pulp
 
 from library import (BAND_LOW, CHANNELS, CTR_LIMIT, DAYS, GROUPS, MONTH_DAYS, MONTH_OF_DAY,
-                     MONTH_START, daily_history)
+                     MONTH_START, OBJECTIVES, daily_history, run_days)
 
 MIN_TXN = 10                 # lower mode: smallest transaction a witness may contain, in dollars
 MARGIN = 1.0                 # lower mode: dollars kept clear of each threshold
 RULES_ONLY_CAP = 10_000_000  # stand-in for "no envelope" (per month)
 GAP = 1e-6                   # relative optimality gap given to HiGHS
 SLOT_PATTERNS = (36, 40, 48, 52)  # evenly spaced slot days per year tried for the lower bound
+# Cash stays below $10,000 a day, so questions about inflow need many more deposit days.
+SLOT_PATTERNS_IN = (122, 183)
+
+
+def patterns_for(objective):
+    return SLOT_PATTERNS_IN if objective in ("IN", "CASH") else SLOT_PATTERNS
 MONOTONE = {"amount_count"}  # alert condition can only become true as the window grows
 EXACT_TOL = 100              # dollars: bounds closer than this are reported as exact
 
@@ -54,8 +64,8 @@ def slot_grid(n):
 
 
 class GridMILP:
-    def __init__(self, rules, envelope, history, grid, mode):
-        assert mode in ("upper", "lower")
+    def __init__(self, rules, envelope, history, grid, mode, objective="HR"):
+        assert mode in ("upper", "lower") and objective in OBJECTIVES
         self.grid, self.hist, self.mode = grid, history, mode
         self.mg = MARGIN if mode == "lower" else 0.0
         self.month_of = [MONTH_OF_DAY[a] for a, _ in grid]
@@ -107,7 +117,12 @@ class GridMILP:
 
         for r in rules:
             self._encode(r)
-        self.B = pulp.lpSum(self.amt["HR"])
+        if objective == "THRU":  # the smaller of total in and total out
+            self.B = pulp.LpVariable("thru", 0)
+            P += self.B <= self.S("IN", I)
+            P += self.B <= self.S("OUT", I)
+        else:
+            self.B = self.S(objective, I)
         if mode == "lower":  # tie-break: no pointless inflows or transactions (worth far less than $1 of B)
             P += self.B - 1e-6 * self.S("IN", I) - 1e-4 * pulp.lpSum(self.cnt[c][i] for c in CHANNELS for i in I)
         else:
@@ -150,23 +165,21 @@ class GridMILP:
         if r["window"] == "month":
             return [([i for i in range(n) if self.month_of[i] == m], 0) for m in range(12)]
         W = r["window"]
-        if self.mode == "lower":  # every real window ending on every day
-            seen, out = set(), []
-            for d in range(DAYS):
-                ps = tuple(i for i, (a, _) in enumerate(self.grid) if d - W + 1 <= a <= d)
-                key = (ps, max(0, W - 1 - d))
-                if ps and key not in seen:
-                    seen.add(key)
-                    out.append((list(ps), key[1]))
-            return out
-        out = []  # upper: unions of consecutive periods, each inside a real window
-        for i in range(n):
-            span, j = 0, i
-            while j < n and span + self.grid[j][1] <= W:
-                span += self.grid[j][1]
-                j += 1
-            if j > i and (r["type"] in MONOTONE or span == W):
-                out.append((list(range(i, j)), 0))
+        seen, out = set(), []
+        for e in run_days(r):  # one real window per run day
+            s = e - W + 1
+            lo, hi, h = max(s, 0), min(e, DAYS - 1), max(0, -s)  # days in this year, history days
+            # the periods lying wholly inside the window (lower mode: slot days, always whole)
+            ps = tuple(i for i, (a, L) in enumerate(self.grid) if a >= lo and a + L - 1 <= hi)
+            if not ps:
+                continue
+            if self.mode == "upper" and r["type"] not in MONOTONE:
+                # a non-monotone rule is only checked where the periods cover the window exactly
+                if self.grid[ps[0]][0] != lo or sum(self.grid[i][1] for i in ps) != hi - lo + 1:
+                    continue
+            if (ps, h) not in seen:
+                seen.add((ps, h))
+                out.append((list(ps), h))
         return out
 
     def _encode(self, r):
@@ -255,22 +268,31 @@ def monthly(days):
     return out
 
 
-def bounds(rules, envelope, history, time_limit=60, block=True, patterns=SLOT_PATTERNS, check=None, threads=None):
+def value(days, objective="HR"):
+    """The objective, computed from a day-by-day plan."""
+    tot = {g: sum(d[c] for d in days for c in GROUPS[g]) for g in ("IN", "OUT")}
+    if objective == "THRU":
+        return min(tot["IN"], tot["OUT"])
+    return sum(d[c] for d in days for c in GROUPS[objective])
+
+
+def bounds(rules, envelope, history, time_limit=60, block=True, patterns=SLOT_PATTERNS, check=None,
+           threads=None, objective="HR"):
     """Bracket B. Returns lower (best verified plan), upper (proven), and the plan.
 
     check(days) -> bool replays a candidate plan through the engine; a plan that fails is not
     used as the lower bound."""
     res = dict(upper=float("inf"), upper_src=None, lower=None, days=None, lower_src=None, rejected=0)
-    up = GridMILP(rules, envelope, history, month_grid(), "upper").solve(time_limit, threads)
+    up = GridMILP(rules, envelope, history, month_grid(), "upper", objective).solve(time_limit, threads)
     if up:
         res.update(upper=up["bound"], upper_src="month grid")
     for n in patterns:
         g = slot_grid(n)
-        lo = GridMILP(rules, envelope, history, g, "lower").solve(time_limit, threads)
+        lo = GridMILP(rules, envelope, history, g, "lower", objective).solve(time_limit, threads)
         if not lo:
             continue
         days = to_days(g, lo["rows"])
-        B = sum(d["HR"] for d in days)
+        B = value(days, objective)
         if res["lower"] is None or B > res["lower"]:
             if check is None or check(days):
                 res.update(lower=B, days=days, lower_src=f"{n} slot days")
@@ -279,7 +301,7 @@ def bounds(rules, envelope, history, time_limit=60, block=True, patterns=SLOT_PA
         if res["lower"] is not None and res["upper"] - res["lower"] <= EXACT_TOL:
             break
     if block and (res["lower"] is None or res["upper"] - res["lower"] > EXACT_TOL):
-        bl = GridMILP(rules, envelope, history, block_grid(), "upper").solve(time_limit, threads)
+        bl = GridMILP(rules, envelope, history, block_grid(), "upper", objective).solve(time_limit, threads)
         if bl and bl["bound"] < res["upper"]:
             res.update(upper=bl["bound"], upper_src="block grid")
     lo = res["lower"]

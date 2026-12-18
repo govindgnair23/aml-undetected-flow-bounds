@@ -2,17 +2,19 @@
 
 Worst-case undetected flow under an AML rule library, as a prototype for the question: *over
 12 months, how much can one customer in a segment send to high-risk jurisdictions without any
-rule alerting?*
+rule alerting?* The same machinery answers the other directions (total sent out, received,
+deposited in cash, passed through) and compares run schedules for the rolling rules.
 
-See [`report.md`](report.md) for the results. Each witness plan, as dated transactions, is in
-[`witness/`](witness).
+See [`report.md`](report.md) for the results, and [`RULES.md`](RULES.md) for the rule sign-off
+table. Each headline witness plan, as dated transactions, is in [`witness/`](witness).
 
 | File | Role |
 |---|---|
-| `library.py` | Rule library (17 rules, as data), segment thresholds, envelopes, history, calendar |
+| `library.py` | Rule library (17 rules, as data, with their source wording), segment thresholds, envelopes, history, calendar, run schedules, questions |
 | `model.py` | MILP models that bracket B: a relaxation for the upper bound, a restriction for the witness |
 | `engine.py` | Independent rule engine that replays a witness transaction by transaction |
-| `run.py` | Runs all segments and the sensitivity analyses, and writes `report.md` and `witness/` |
+| `run.py` | Runs all segments, questions, schedules and sensitivity analyses, and writes `report.md` and `witness/` |
+| `signoff.py` | Writes `RULES.md`: each rule's wording beside the model's reading, its schedule and the days it never looks at |
 | `lean/` | Lean pilot: machine-checked soundness and tightness for a toy library (see `lean/README.md`) |
 
 ```bash
@@ -20,16 +22,24 @@ pip install -r requirements.txt
 ```
 
 ```bash
+python3 signoff.py
+```
+
+```bash
 python3 run.py
 ```
 
-A full run takes about an hour on 4 cores.
+A full run takes about 1.5 hours on 4 cores. `python3 run.py --skip-sensitivity` skips the
+per-rule sensitivity analyses, and `AML_TIME_SCALE=0.1` shortens every solve for a smoke test.
 
 ## Rules, windows and the envelope
 
 A rule alerts when **all** its conditions hold, so it is evaded by keeping **any one** false.
-Rules run over a calendar month, a single day, or a rolling window of W days that is checked
-on every day of the year.
+Rules run over a calendar month, a single day, or a rolling window of W days. A rolling rule
+has a run schedule (`runs` in `library.py`): daily, weekly on a given weekday, or monthly on a
+given day. Each run looks at the W days ending on the run day. When the lookback is shorter
+than the time between runs, some days are never looked at; `RULES.md` lists them. Runs early
+in the next year still see the last days of this year, so year-end activity is not free.
 
 | Type | Alerts when |
 |---|---|
@@ -47,14 +57,26 @@ monthly inflow, cash, transaction counts, and keeping each day's cash below the 
 transaction report threshold. Without it, padding with clean flow can make many libraries
 unbounded, so the report gives B both with and without it.
 
+## Questions
+
+The objective is a parameter (`objective=` in `model.bounds`, listed in `library.OBJECTIVES`):
+
+| Objective | Maximises, over 12 months with no alert |
+|---|---|
+| `HR` | wires to high-risk jurisdictions (the headline) |
+| `OUT` | total sent out |
+| `IN` | total received |
+| `CASH` | total cash deposited |
+| `THRU` | the smaller of total in and total out (equal to `OUT` when the account starts empty) |
+
 ## How B is computed
 
-The exact problem, a 365-day grid with every rolling window checked on every day, is too hard
+The exact problem, a 365-day grid with every rolling window checked on every run day, is too hard
 to solve directly. Both HiGHS and CP-SAT were tried, and neither found good plans or useful
 bounds in minutes. So B is bracketed instead:
 
 - **Upper bound, from a relaxation.** The same rules on 12 monthly periods or about 63
-  week-and-month blocks. Rolling rules are checked only on windows made of whole periods, and
+  week-and-month blocks. Each rolling window is checked only on the whole periods inside it, and
   amounts are real numbers. Removing constraints can only raise the optimum, so it is a proven
   upper bound.
 - **Lower bound, from a restriction.** Transactions are allowed only on evenly spaced slot

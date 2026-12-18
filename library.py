@@ -10,8 +10,9 @@ wires to high-risk jurisdictions, high-risk geography activity, significant
 change, rapid movement of funds, cash structuring, funnel accounts.
 
 Time is a grid of days over one calendar year (365 days). A rule's `window` is either
-"month" (evaluated once per calendar month) or an integer W (evaluated every day over the
-rolling W days ending that day; W=1 is a daily rule).
+"month" (evaluated once per calendar month) or an integer W (evaluated on each run day over
+the W days ending that day; W=1 is a daily rule). Run days come from the rule's `runs`
+schedule: daily unless one of SCHEDULES says otherwise.
 
 Channels (per day, per customer):
   HR     outbound wires to high-risk jurisdictions
@@ -51,46 +52,92 @@ BAND_LOW = 8_000  # lower edge of the structuring band; the upper edge is CTR_LI
 #   flow_through  : sum(x_on) > X AND  sum(dst) >= p * sum(src)      (x_on is "src" or "dst")
 # Window: "month" unless the rule sets `window` to a number of days (rolling). amount_growth is
 # monthly only. single_txn looks at each transaction, so its window does not matter.
+# Run schedule (rolling rules only, field `runs`): the days on which the rule is evaluated, each
+# time over the W days ending on that day (that day included):
+#   "daily"            every day
+#   ("weekly", "Mon")  every Monday
+#   ("monthly", 15)    the 15th of every month; ("monthly", "last") the last day of every month
+# Runs early in the next year still see the last days of this one (with no activity after the
+# horizon), so activity at the end of the year is not free.
 # Counts over a group are counts of transactions; "CASHB" counts cash deposits in the band.
 
 def _rules(t):
-    """t: dict of per-segment thresholds keyed by rule id."""
+    """t: dict of per-segment thresholds keyed by rule id. `text` is the rule as a bank would
+    write it in its scenario documentation; the model reads the structured fields, and the
+    sign-off table (RULES.md) puts the two side by side for a person to approve."""
+    def m(x):
+        return f"${x:,.0f}"
+
+    def pc(x):
+        return f"{x:.0%}"
     return [
         dict(id="R01", name="Large single wire to high-risk jurisdiction", type="single_txn",
-             grp="HR", X=t["R01"]),
+             grp="HR", X=t["R01"],
+             text=f"Any outgoing wire to a high-risk jurisdiction above {m(t['R01'])}."),
         dict(id="R02", name="High-risk geography activity", type="amount_count",
-             grp="HR", X=t["R02"][0], k=t["R02"][1]),
+             grp="HR", X=t["R02"][0], k=t["R02"][1],
+             text=f"Wires to high-risk jurisdictions in a calendar month total more than {m(t['R02'][0])} "
+                  f"across {t['R02'][1]} or more wires."),
         dict(id="R03", name="Concentration of outflows to high-risk jurisdictions", type="amount_share",
-             num="HR", den="OUT", X=t["R03"][0], p=t["R03"][1]),
+             num="HR", den="OUT", X=t["R03"][0], p=t["R03"][1],
+             text=f"Wires to high-risk jurisdictions in a calendar month total more than {m(t['R03'][0])} "
+                  f"and exceed {pc(t['R03'][1])} of all outgoing payments that month."),
         dict(id="R04", name="Significant change in high-risk activity", type="amount_growth",
-             grp="HR", X=t["R04"][0], g=t["R04"][1], lookback=3),
+             grp="HR", X=t["R04"][0], g=t["R04"][1], lookback=3,
+             text=f"Wires to high-risk jurisdictions in a calendar month total more than {m(t['R04'][0])} "
+                  f"and exceed the average of the previous 3 months by more than {pc(t['R04'][1])}."),
         dict(id="R05", name="Rapid movement of funds (in and out)", type="flow_through",
-             src="IN", dst="OUT", x_on="dst", X=t["R05"][0], p=t["R05"][1]),
+             src="IN", dst="OUT", x_on="dst", X=t["R05"][0], p=t["R05"][1],
+             text=f"Outgoing payments in a calendar month total more than {m(t['R05'][0])} and amount "
+                  f"to at least {pc(t['R05'][1])} of the funds received that month."),
         dict(id="R06", name="High-value / high-frequency international wires", type="amount_count",
-             grp="INTL", X=t["R06"][0], k=t["R06"][1]),
+             grp="INTL", X=t["R06"][0], k=t["R06"][1],
+             text=f"International wires in a calendar month total more than {m(t['R06'][0])} "
+                  f"across {t['R06'][1]} or more wires."),
         dict(id="R07", name="Cash deposit activity", type="amount_count",
-             grp="CASH", X=t["R07"][0], k=t["R07"][1]),
+             grp="CASH", X=t["R07"][0], k=t["R07"][1],
+             text=f"Cash deposits in a calendar month total more than {m(t['R07'][0])} "
+                  f"across {t['R07'][1]} or more deposits."),
         dict(id="R08", name="Profile deviation in total outflows", type="amount_growth",
-             grp="OUT", X=t["R08"][0], g=t["R08"][1], lookback=3),
+             grp="OUT", X=t["R08"][0], g=t["R08"][1], lookback=3,
+             text=f"Outgoing payments in a calendar month total more than {m(t['R08'][0])} and exceed "
+                  f"the average of the previous 3 months by more than {pc(t['R08'][1])}."),
         dict(id="R09", name="Cash in, international wire out", type="flow_through",
-             src="CASH", dst="INTL", x_on="src", X=t["R09"][0], p=t["R09"][1]),
+             src="CASH", dst="INTL", x_on="src", X=t["R09"][0], p=t["R09"][1],
+             text=f"Cash deposits in a calendar month total more than {m(t['R09'][0])} and international "
+                  f"wires that month amount to at least {pc(t['R09'][1])} of them."),
         dict(id="R10", name="Funnel account (many inbound credits)", type="amount_count",
-             grp="ELEC", X=t["R10"][0], k=t["R10"][1]),
+             grp="ELEC", X=t["R10"][0], k=t["R10"][1],
+             text=f"Incoming electronic credits in a calendar month total more than {m(t['R10'][0])} "
+                  f"across {t['R10'][1]} or more credits."),
         dict(id="R11", name="Large single international wire", type="single_txn",
-             grp="FW", X=t["R11"]),
+             grp="FW", X=t["R11"],
+             text=f"Any outgoing wire to a foreign, not high-risk, jurisdiction above {m(t['R11'])}."),
         # ---- daily and rolling-window rules ----
         dict(id="R12", name="Structuring: cash deposits just under the CTR threshold (rolling 7 days)",
-             type="amount_count", grp="CASHB", X=0, k=t["R12"], window=7),
+             type="amount_count", grp="CASHB", X=0, k=t["R12"], window=7,
+             text=f"{t['R12']} or more cash deposits of {m(BAND_LOW)} up to but not including "
+                  f"{m(CTR_LIMIT)} within 7 days."),
         dict(id="R13", name="Cash velocity (rolling 7 days)", type="amount_count",
-             grp="CASH", X=t["R13"][0], k=t["R13"][1], window=7),
+             grp="CASH", X=t["R13"][0], k=t["R13"][1], window=7,
+             text=f"Cash deposits over 7 days total more than {m(t['R13'][0])} across "
+                  f"{t['R13'][1]} or more deposits."),
         dict(id="R14", name="High-risk wire velocity (rolling 7 days)", type="amount_count",
-             grp="HR", X=t["R14"][0], k=t["R14"][1], window=7),
+             grp="HR", X=t["R14"][0], k=t["R14"][1], window=7,
+             text=f"Wires to high-risk jurisdictions over 7 days total more than {m(t['R14'][0])} "
+                  f"across {t['R14'][1]} or more wires."),
         dict(id="R15", name="Rapid movement of funds (rolling 7 days)", type="flow_through",
-             src="IN", dst="OUT", x_on="dst", X=t["R15"][0], p=t["R15"][1], window=7),
+             src="IN", dst="OUT", x_on="dst", X=t["R15"][0], p=t["R15"][1], window=7,
+             text=f"Outgoing payments over 7 days total more than {m(t['R15'][0])} and amount to at "
+                  f"least {pc(t['R15'][1])} of the funds received over the same 7 days."),
         dict(id="R16", name="High-risk geography activity (rolling 30 days)", type="amount_count",
-             grp="HR", X=t["R16"][0], k=t["R16"][1], window=30),
+             grp="HR", X=t["R16"][0], k=t["R16"][1], window=30,
+             text=f"Wires to high-risk jurisdictions over 30 days total more than {m(t['R16'][0])} "
+                  f"across {t['R16'][1]} or more wires."),
         dict(id="R17", name="Daily outbound spike", type="amount_count",
-             grp="OUT", X=t["R17"][0], k=t["R17"][1], window=1),
+             grp="OUT", X=t["R17"][0], k=t["R17"][1], window=1,
+             text=f"Outgoing payments in one day total more than {m(t['R17'][0])} across "
+                  f"{t['R17'][1]} or more payments."),
     ]
 
 
@@ -140,10 +187,12 @@ CTR_LIMIT = 10_000  # with ctr_avoid, cash deposited in one day stays strictly b
                     # (a currency transaction report aggregates a business day's cash)
 
 
-def library(segment):
+def library(segment, schedule="daily"):
     rules = _rules(SEGMENTS[segment]["thresholds"])
     for r in rules:
         r.setdefault("window", "month")
+        if r["window"] != "month":
+            r["runs"] = SCHEDULES[schedule].get(r["id"], "daily")
     return rules
 
 
@@ -159,3 +208,113 @@ def history(segment):
 
 def daily_history(hist, channel):
     return hist[channel][-1] // 30  # whole dollars per day
+
+
+# ---- calendar dates and run schedules ----
+import datetime as _dt
+
+YEAR = 2027  # any non-leap year that starts on the weekday wanted; used for weekdays and dates
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def date_of(day):
+    return _dt.date(YEAR, 1, 1) + _dt.timedelta(days=day)
+
+
+def runs_on(runs, day):
+    if runs == "daily":
+        return True
+    kind, when = runs
+    d = date_of(day)
+    if kind == "weekly":
+        return WEEKDAYS[d.weekday()] == when
+    if kind == "monthly":
+        return d.day == when if when != "last" else (d + _dt.timedelta(days=1)).day == 1
+    raise ValueError(runs)
+
+
+def run_days(r):
+    """Days on which a rolling rule's window ends. Includes runs after the horizon whose
+    window still holds a day of this year (no activity is assumed after the horizon)."""
+    W = r["window"]
+    return [e for e in range(DAYS + W - 1) if runs_on(r.get("runs", "daily"), e)]
+
+
+def unmonitored(r):
+    """Days of the year that no evaluation of a rolling rule looks at."""
+    if r["window"] == "month" or r["type"] == "single_txn":
+        return []
+    seen = set()
+    for e in run_days(r):
+        seen.update(range(max(0, e - r["window"] + 1), min(e, DAYS - 1) + 1))
+    return [d for d in range(DAYS) if d not in seen]
+
+
+def runs_label(runs):
+    if runs == "daily":
+        return "daily"
+    kind, when = runs
+    if kind == "weekly":
+        return f"weekly, {when}"
+    return "monthly, last day" if when == "last" else f"monthly, day {when}"
+
+
+# Rolling-rule schedules to compare. Unlisted rolling rules run daily.
+SCHEDULES = {
+    "daily": {},
+    # a weekly batch: 7-day rules become back-to-back weeks, the 30-day rule runs once a week
+    "weekly": {"R12": ("weekly", "Sun"), "R13": ("weekly", "Sun"), "R14": ("weekly", "Sun"),
+               "R15": ("weekly", "Sun"), "R16": ("weekly", "Sun")},
+    # a month-end batch: the same lookbacks, evaluated only on the last day of each month
+    "month-end": {"R12": ("monthly", "last"), "R13": ("monthly", "last"), "R14": ("monthly", "last"),
+                  "R15": ("monthly", "last"), "R16": ("monthly", "last")},
+}
+
+
+# ---- the model's own reading of a rule (for the sign-off table) ----
+def _grp(g):
+    return {"CASHB": f"cash deposits in [{BAND_LOW:,}, {CTR_LIMIT:,})"}.get(g, g)
+
+
+def reading(r):
+    """The rule as the model encodes it: alert iff every condition holds."""
+    ty = r["type"]
+    if r["window"] == "month":
+        per = "calendar month"
+    else:
+        per = "1 day" if r["window"] == 1 else f"{r['window']} days ending on each run day"
+    if ty == "single_txn":
+        return f"some transaction t in {r['grp']} with amount(t) > {r['X']:,}"
+    if ty == "amount_count":
+        a = f"sum({_grp(r['grp'])}) > {r['X']:,} AND " if r["X"] > 0 else ""
+        return f"{a}count({_grp(r['grp'])}) >= {r['k']}, over the {per}"
+    if ty == "amount_share":
+        return (f"sum({r['num']}) > {r['X']:,} AND sum({r['num']}) > {r['p']:.0%} x sum({r['den']}), "
+                f"over the {per}")
+    if ty == "amount_growth":
+        return (f"sum({r['grp']}) > {r['X']:,} AND sum({r['grp']}) > {1 + r['g']:.2f} x mean of the "
+                f"previous {r['lookback']} calendar months")
+    if ty == "flow_through":
+        return (f"sum({r[r['x_on']]}) > {r['X']:,} AND sum({r['dst']}) >= {r['p']:.0%} x sum({r['src']}), "
+                f"over the {per}")
+    raise ValueError(ty)
+
+
+# Points a person must confirm because the source wording leaves them open.
+ASSUMPTIONS = {
+    "single_txn": "Compares each transaction, not the day's total.",
+    "amount_count": "Counts transactions, not counterparties; 'more than' is strict, 'or more' is not.",
+    "amount_share": "A month with no outgoing payments has share 0, so it cannot alert.",
+    "amount_growth": "Previous months come from the customer's history before the year starts.",
+    "flow_through": "Funds received and sent in the same window, in any order; no matching of dollars.",
+}
+
+
+# ---- questions the optimiser can answer ----
+OBJECTIVES = {
+    "HR": "sent to high-risk jurisdictions",
+    "OUT": "sent out in total",
+    "IN": "received in total",
+    "CASH": "deposited in cash",
+    "THRU": "passed through the account (the smaller of total in and total out)",
+}

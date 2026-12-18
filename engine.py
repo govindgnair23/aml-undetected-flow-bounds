@@ -9,7 +9,8 @@ The engine sees one CASH channel. Whether a deposit counts as a structuring-band
 """
 from dataclasses import dataclass
 
-from library import BAND_LOW, CTR_LIMIT, DAYS, GROUPS, MONTH_DAYS, MONTH_OF_DAY, MONTH_START, daily_history
+from library import (BAND_LOW, CTR_LIMIT, DAYS, GROUPS, MONTH_DAYS, MONTH_OF_DAY, MONTH_START, daily_history,
+                     run_days)
 
 # engine-side channel -> the base groups it feeds (cash is classified by amount below)
 BASE = {"HR": "HR", "FW": "FW", "DOM": "DOM", "ELEC": "ELEC"}
@@ -96,9 +97,10 @@ def evaluate(rules, txns, history, ctr_avoid=True):
             periods = [(m, list(month_days(m)), 0) for m in range(12)]
             if ty == "single_txn":
                 periods = [(d, [d], 0) for d in range(DAYS)]
-        else:
+        else:  # one window per run day, over the W days ending that day
             W = r["window"]
-            periods = [(d, list(range(max(0, d - W + 1), d + 1)), max(0, W - 1 - d)) for d in range(DAYS)]
+            periods = [(e, list(range(max(0, e - W + 1), min(e, DAYS - 1) + 1)), max(0, W - 1 - e))
+                       for e in run_days(r)]
         for key, days, h in periods:
             if ty == "single_txn":
                 biggest = max((day_max.get((r["grp"], d), 0) for d in days), default=0) / 100

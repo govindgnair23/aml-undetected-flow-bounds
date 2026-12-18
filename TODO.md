@@ -7,20 +7,24 @@
   - [ ] history controlled by the adversary: non-linear. Bound it with a relaxation and a witness, using a
         non-linear solver or a piecewise approximation. Quantify the "noisy history" evasion, where
         alternating big and small periods inflate the std dev and raise the threshold.
+- [ ] Inflow questions are bounded only by the envelope in this library: add inbound rules (e.g. inbound
+      wires from high-risk jurisdictions) and report which questions no rule bounds.
 - [ ] Distinct counts (counterparties, countries) and largest-transaction aggregates.
 
 ## Lookbacks and run dates
-- [ ] Add a run schedule per rule (daily, weekly on a given weekday, monthly on a given date), so windows
+- [x] Add a run schedule per rule (daily, weekly on a given weekday, monthly on a given date), so windows
       are checked only on run dates.
-- [ ] Report gaps caused by timing: lookback shorter than the run interval (unmonitored days), and bursts
-      split across fixed run-date boundaries.
+- [x] Report gaps caused by timing: lookback shorter than the run interval (unmonitored days, in `RULES.md`).
+- [ ] Bursts split across fixed run-date boundaries: covered by the bounds, but not yet reported as a named
+      escape route.
+- [ ] Monthly rules on a schedule other than the calendar month end (e.g. the 15th to the 14th).
 - [ ] Plan for scale: split large libraries (100+ rules) by channel or rule group.
 
 ## Questions the optimiser can answer
-- [ ] Make the objective configurable:
-  - [ ] maximum outflow (all, or to given destinations): today's setup;
-  - [ ] maximum inflow (e.g. cash, or wires from high-risk jurisdictions);
-  - [ ] maximum flow-through (the smaller of total in and total out);
+- [x] Make the objective configurable:
+  - [x] maximum outflow (all, or to high-risk destinations);
+  - [x] maximum inflow (all, or cash); inbound wires from high-risk jurisdictions need a new channel;
+  - [x] maximum flow-through (the smaller of total in and total out);
   - [ ] maximum pass-through within N days (money held at most N days).
 
 ## User input
@@ -32,9 +36,11 @@
 - [ ] The question: objective and horizon.
 
 ## Setup safeguards (agent-assisted configuration)
-- [ ] Generate a rule-by-rule table, each rule as written next to how it is encoded, for a person to sign off.
+- [x] Generate a rule-by-rule table, each rule as written next to how it is encoded, for a person to sign off
+      (`signoff.py` writes `RULES.md`; today the wording is typed into `library.py`, not imported).
 - [ ] Flag ambiguous rule semantics instead of guessing: more-than versus at-least, calendar month versus
-      30 days, reversals, time zones.
+      30 days, reversals, time zones. (`RULES.md` lists a fixed point to confirm per rule type; it should
+      come from the rule's own wording.)
 - [ ] Replay real historical transactions through both the production monitoring system and `engine.py`,
       and require their alerts to match before the numbers are relied on.
 - [ ] Keep the existing checks: both bounds must meet, monotonicity checks, and independent replay of every

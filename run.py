@@ -7,23 +7,31 @@ For each segment:
   4. value of each rule (B with that rule removed)
   5. threshold sensitivity (B with each threshold tightened by 10%)
   6. envelope sweep (B as the customer's available inflow changes)
+  7. other questions: total sent out, received, deposited in cash (and flow-through)
+  8. run schedules: the same questions with the rolling rules run weekly or at month end
 Every figure is a range [lower, upper]; one number means the two bounds meet.
+
+  python3 run.py                     everything (about 1.5 hours on 4 cores)
+  python3 run.py --skip-sensitivity  headline, questions and schedules only
 """
 import copy
 import csv
 import datetime
 import multiprocessing as mp
 import os
+import sys
 import time
 
 from engine import evaluate, witness_transactions
-from library import SEGMENTS, history, library
-from model import EXACT_TOL, bounds, rules_only
+from library import OBJECTIVES, SCHEDULES, SEGMENTS, YEAR, history, library, runs_label, unmonitored
+from model import EXACT_TOL, bounds, patterns_for, rules_only
 
-MAIN_TIME = 120   # seconds per solve for the headline results
-SENS_TIME = 45    # seconds per solve for sensitivity runs
+SCALE = float(os.environ.get("AML_TIME_SCALE", 1))  # e.g. 0.1 for a quick smoke test
+MAIN_TIME = 120 * SCALE   # seconds per solve for the headline results
+SENS_TIME = 45 * SCALE    # seconds per solve for sensitivity runs
 SENS_PATTERNS = (36, 48)
-YEAR = 2027       # any non-leap year; used only to print dates
+Q_TIME = 90 * SCALE  # seconds per solve for the other questions and schedules
+QUESTIONS = ("HR", "OUT", "IN", "CASH")  # flow-through equals OUT here (see the report)
 
 
 def money(x):
@@ -86,6 +94,12 @@ def job(args):
         payload = (rid, label)
     elif kind == "sweep":
         env = dict(env, in_cap=env["in_cap"] * payload, cash_cap=env["cash_cap"] * payload)
+    elif kind == "question":
+        obj, sched = payload
+        rules = library(seg, sched)
+        res = bounds(rules, env, h, check=checker(rules, seg), time_limit=Q_TIME, threads=1,
+                     objective=obj, patterns=patterns_for(obj), block=True)
+        return (kind, seg, payload, (res["lower"], res["upper"]))
     elif kind == "rules_only":
         res = rules_only(rules, h, check=checker(rules, seg), **kw)
         return (kind, seg, None, (res["lower"], res["upper"] if res["bounded"] else float("inf")))
@@ -94,6 +108,7 @@ def job(args):
 
 
 def main():
+    sensitivity = "--skip-sensitivity" not in sys.argv
     t0 = time.time()
     segs = list(SEGMENTS)
     os.makedirs("witness", exist_ok=True)
@@ -116,7 +131,12 @@ def main():
 
     # 3-6. sensitivity, in parallel
     jobs = []
-    for seg in segs:
+    for seg in segs:  # 7-8. other questions, and every question under the other schedules
+        for obj in QUESTIONS:
+            for sched in SCHEDULES:
+                if (obj, sched) != ("HR", "daily"):
+                    jobs.append(("question", seg, (obj, sched)))
+    for seg in segs if sensitivity else []:
         jobs.append(("rules_only", seg, None))
         for r in library(seg):
             jobs.append(("drop", seg, r["id"]))
@@ -124,7 +144,7 @@ def main():
                 jobs.append(("tighten", seg, (r["id"], label, nr)))
         for m in (0.5, 2, 4, 8):
             jobs.append(("sweep", seg, m))
-    print(f"running {len(jobs)} sensitivity cases...", flush=True)
+    print(f"running {len(jobs)} cases...", flush=True)
     # spawn, not fork: HiGHS's thread pool is not fork-safe once the parent has used it
     by = {}
     with mp.get_context("spawn").Pool(4) as pool:
@@ -133,10 +153,19 @@ def main():
             if i % 10 == 0:
                 print(f"  {i}/{len(jobs)} ({time.time() - t0:.0f}s)", flush=True)
 
+    for seg in segs:  # the headline is the (HR, daily) question
+        by[("question", seg)][("HR", "daily")] = (main_res[seg]["res"]["lower"], main_res[seg]["res"]["upper"])
     raw = copy.deepcopy(by)  # unclipped values, for the consistency checks
     # Removing a rule or loosening the envelope cannot lower B, and tightening a threshold cannot
     # raise it, so each sensitivity range can be clipped by the headline bounds.
     for seg in segs:
+        q = by[("question", seg)]
+        for obj in QUESTIONS:  # fewer runs cannot lower B
+            dlo = q[(obj, "daily")][0]
+            for sched in SCHEDULES:
+                vlo, vup = q[(obj, sched)]
+                q[(obj, sched)] = (max(vlo or 0, dlo or 0), vup)
+    for seg in segs if sensitivity else []:
         lo, up = main_res[seg]["res"]["lower"], main_res[seg]["res"]["upper"]
         for kind in ("drop", "sweep", "rules_only"):
             for key, (vlo, vup) in by[(kind, seg)].items():
@@ -147,7 +176,7 @@ def main():
         for key, (vlo, vup) in by[("tighten", seg)].items():
             by[("tighten", seg)][key] = (vlo, min(vup, up))
 
-    write_report(segs, main_res, monthly_only, by, raw, time.time() - t0)
+    write_report(segs, main_res, monthly_only, by, raw, time.time() - t0, sensitivity)
     print(f"done in {time.time() - t0:.0f}s -> report.md")
 
 
@@ -161,7 +190,7 @@ def write_csv(seg, txns):
             w.writerow([date.strftime("%d %b"), t.channel, f"{t.amount_cents / 100:.2f}"])
 
 
-def write_report(segs, main_res, monthly_only, by, raw, secs):
+def write_report(segs, main_res, monthly_only, by, raw, secs, sensitivity=True):
     L = []
     w = L.append
     w("# Undetected flow to high-risk jurisdictions: prototype results\n")
@@ -170,7 +199,8 @@ def write_report(segs, main_res, monthly_only, by, raw, secs):
     w("The library has 17 rules: 11 evaluated per calendar month and 6 daily or rolling-window rules "
       "(structuring, cash velocity, high-risk wire velocity, rapid movement and high-risk activity over "
       "rolling 7 and 30 days, and a daily outbound spike). Thresholds, envelopes and histories are "
-      "illustrative (see `library.py`).\n")
+      "illustrative (see `library.py`); `RULES.md` sets each rule's wording beside the model's reading "
+      "of it for sign-off.\n")
     w("Each figure is bracketed: the **upper bound** is proven by a relaxed model, the **lower bound** is "
       "a concrete plan replayed transaction by transaction through the independent rule engine "
       "(`engine.py`) with no alert. One number means the two meet (to within "
@@ -181,10 +211,11 @@ def write_report(segs, main_res, monthly_only, by, raw, secs):
     w("|---|---|---|---|---|---|")
     for seg in segs:
         m, res = main_res[seg], main_res[seg]["res"]
-        ro = by[("rules_only", seg)][None]
+        ro = by.get(("rules_only", seg), {}).get(None, (None, None))
         w(f"| {seg} | **{rng(res['lower'], res['upper'])}** | {rng(*monthly_only[seg])} | {rng(*ro)} | "
           f"{len(m['alerts'])} | {money(SEGMENTS[seg]['envelope']['in_cap'])} |")
     w("")
+    write_questions(w, segs, by)
 
     for seg in segs:
         s, m = SEGMENTS[seg], main_res[seg]
@@ -212,15 +243,17 @@ def write_report(segs, main_res, monthly_only, by, raw, secs):
           "days for daily and rolling rules). Value of rule: how much B rises if the rule is removed.\n")
         w("| Rule | Name | Window | Escape route | B without rule | Value of rule |")
         w("|---|---|---|---|---|---|")
-        drops = by[("drop", seg)]
+        drops = by.get(("drop", seg), {})
         for r in library(seg):
             esc = "; ".join(f"{k} ({_periods(v, r)})" for k, v in m["escapes"][r["id"]].items())
+            if r["id"] not in drops:
+                w(f"| {r['id']} | {r['name']} | {_window(r)} | {esc} | - | - |")
+                continue
             dlo, dup = drops[r["id"]]
-            win = "month" if r["window"] == "month" else ("day" if r["window"] == 1 else f"{r['window']} days")
-            if r["type"] == "single_txn":
-                win = "each txn"
-            w(f"| {r['id']} | {r['name']} | {win} | {esc} | {rng(dlo, dup)} | {_delta(lo, up, dlo, dup)} |")
+            w(f"| {r['id']} | {r['name']} | {_window(r)} | {esc} | {rng(dlo, dup)} | {_delta(lo, up, dlo, dup)} |")
         w("")
+        if not sensitivity:
+            continue
 
         w("### Tightening one threshold by 10%\n")
         tg = by[("tighten", seg)]
@@ -259,6 +292,20 @@ def write_report(segs, main_res, monthly_only, by, raw, secs):
     bad = []
     clipped, by = by, raw
     for seg in segs:
+        q = by[("question", seg)]
+        for obj in QUESTIONS:
+            dlo = q[(obj, "daily")][0]
+            for sched in SCHEDULES:
+                vlo, vup = q[(obj, sched)]
+                if vlo is None:
+                    bad.append(f"{seg}: {obj} under the {sched} schedule: no verified plan found")
+                if dlo is not None and vup < dlo - EXACT_TOL:
+                    bad.append(f"{seg}: {obj}: fewer runs ({sched}) give at most {money(vup)} < {money(dlo)}")
+            for small, big in (("HR", "OUT"), ("OUT", "IN"), ("CASH", "IN")):
+                slo, bup = q[(small, "daily")][0], q[(big, "daily")][1]
+                if slo is not None and bup < slo - EXACT_TOL:
+                    bad.append(f"{seg}: {small} at least {money(slo)} but {big} at most {money(bup)}")
+    for seg in segs if sensitivity else []:
         lo, up = main_res[seg]["res"]["lower"], main_res[seg]["res"]["upper"]
         for rid, (dlo, dup) in by[("drop", seg)].items():
             if dup < lo - EXACT_TOL:
@@ -281,8 +328,9 @@ def write_report(segs, main_res, monthly_only, by, raw, secs):
 
     w("## Method and limits\n")
     w("- **Exact problem.** One calendar year on a grid of 365 days. Monthly rules are evaluated on calendar "
-      "months, rolling rules on every window ending on every day (windows reaching back before 1 January use "
-      "the history in `library.py`). Cash deposited in a day stays below $10,000, since a currency transaction "
+      "months, rolling rules on the window ending on each of their run days (daily unless a schedule says "
+      "otherwise; runs early next year still see the last days of this year, with no activity assumed after "
+      "31 December; windows reaching back before 1 January use the history in `library.py`). Cash deposited in a day stays below $10,000, since a currency transaction "
       "report aggregates a business day's cash. Single customer only; linked accounts are out of scope.")
     w("- **Upper bound (relaxation).** The same model on 12 monthly periods, or on ~63 week-and-month "
       "blocks, where rolling rules are checked only on windows made of whole periods and amounts are real "
@@ -299,6 +347,56 @@ def write_report(segs, main_res, monthly_only, by, raw, secs):
       "evaded when the day's total is at most X times n.")
     w(f"- Run time: {secs / 60:.0f} minutes.")
     open("report.md", "w").write("\n".join(L) + "\n")
+
+
+def write_questions(w, segs, by):
+    w("## Other questions\n")
+    w("The same library and envelope, asked a different question: the most a customer can move "
+      "in 12 months, by direction, with no alert. Rolling rules run daily.\n")
+    w("| Segment | Sent to high-risk | Sent out in total | Received | Deposited in cash | "
+      "Inflow envelope (12 months) | Cash envelope (12 months) |")
+    w("|---|---|---|---|---|---|---|")
+    for seg in segs:
+        q, e = by[("question", seg)], SEGMENTS[seg]["envelope"]
+        w(f"| {seg} | " + " | ".join(rng(*q[(o, "daily")]) for o in QUESTIONS) +
+          f" | {money(12 * e['in_cap'])} | {money(12 * e['cash_cap'])} |")
+    w("")
+    w("- **Flow-through** (the smaller of total in and total out) equals *sent out in total*: the "
+      "account starts empty and never goes negative, so every dollar sent out came in first.")
+    w("- Where *received* or *deposited in cash* equals the envelope, no rule limits it: the "
+      "customer's plausible inflow does, and the bound is only as good as that assumption.\n")
+
+    w("## Run schedules\n")
+    w("The same questions with the rolling rules (R12-R16) evaluated less often, each run over the "
+      "same lookback ending on the run day. R17 (one day) still runs daily. The monthly rules do "
+      "not change. Days a rule never looks at are listed in `RULES.md`.\n")
+    sample = {s: {r["id"]: r for r in library(segs[0], s)} for s in SCHEDULES}
+    for s in SCHEDULES:
+        unm = {rid: len(unmonitored(r)) for rid, r in sample[s].items() if "runs" in r}
+        by_label = {}
+        for rid, r in sample[s].items():
+            if "runs" in r:
+                by_label.setdefault(runs_label(r["runs"]), []).append(rid)
+        desc = "; ".join(f"{', '.join(ids)} {lab}" for lab, ids in by_label.items())
+        gaps = ", ".join(f"{rid} {n} days" for rid, n in unm.items() if n) or "none"
+        w(f"- **{s}**: {desc}. Days not monitored: {gaps}.")
+    w("")
+    w("| Segment | Question | " + " | ".join(SCHEDULES) + " |")
+    w("|---|---|" + "---|" * len(SCHEDULES))
+    for seg in segs:
+        q = by[("question", seg)]
+        for obj in QUESTIONS:
+            w(f"| {seg} | {OBJECTIVES[obj]} | " + " | ".join(rng(*q[(obj, s)]) for s in SCHEDULES) + " |")
+    w("")
+
+
+def _window(r):
+    if r["type"] == "single_txn":
+        return "each txn"
+    if r["window"] == "month":
+        return "month"
+    win = "day" if r["window"] == 1 else f"{r['window']} days"
+    return win if r.get("runs", "daily") == "daily" else f"{win}, {runs_label(r['runs'])}"
 
 
 def _delta(lo, up, dlo, dup):
