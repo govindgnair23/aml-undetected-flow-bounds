@@ -30,6 +30,8 @@ Each "alert when A and B" rule becomes "A false OR B false": one binary per rule
 big-M constants computed from variable bounds. The adversary picks splits, so a per-transaction
 threshold X over n transactions is evaded iff the period total is at most X*n.
 """
+import math
+
 import pulp
 
 from library import (BAND_LOW, CHANNELS, CTR_LIMIT, DAYS, GROUPS, MONTH_DAYS, MONTH_OF_DAY,
@@ -48,6 +50,12 @@ def patterns_for(objective):
     return SLOT_PATTERNS_IN if objective in ("IN", "CASH") else SLOT_PATTERNS
 MONOTONE = {"amount_count"}  # alert condition can only become true as the window grows
 EXACT_TOL = 100              # dollars: bounds closer than this are reported as exact
+ZSCORE_DIRS = 24             # directions used to bracket a standard deviation (see _zscore)
+
+
+def sample_sd(xs):
+    m = sum(xs) / len(xs)
+    return math.sqrt(sum((x - m) ** 2 for x in xs) / (len(xs) - 1))
 
 
 def month_grid():
@@ -159,6 +167,57 @@ class GridMILP:
         self.prob += a_expr <= a_rhs + Ma * (1 - z)
         self.prob += b_expr <= b_rhs + Mb * z
 
+    def _any(self, branches):
+        """At least one branch holds; a branch is a list of (expr, rhs) meaning expr <= rhs."""
+        for br in branches:
+            if all(self._ub(e) <= rhs for e, rhs in br):  # this branch always holds
+                return
+        ys = []
+        for br in branches:
+            self.k += 1
+            y = pulp.LpVariable(f"y{self.k}", cat="Binary")
+            ys.append(y)
+            for e, rhs in br:
+                self.prob += e <= rhs + (self._ub(e) - rhs) * (1 - y)
+        self.prob += pulp.lpSum(ys) >= 1
+
+    def _zscore(self, r):
+        """Alert iff cur > X and cur > mean + z * sd, over the previous L months (sample sd).
+
+        fixed baseline: mean and sd come from the L months before the horizon, so the rule is
+        the plain threshold cur <= max(X, mean + z*sd).
+        rolling baseline: the previous L months, which the adversary partly controls. sd is not
+        linear, so it is bracketed. With L = 3 the deviations v = x - mean sum to zero and lie in
+        a plane, and sd = |v| / sqrt(2). For K unit directions u_k evenly spaced around that
+        circle, every v is within pi/K of one of them, so
+            max_k <u_k, v>  <=  |v|  <=  max_k <u_k, v> / cos(pi/K).
+        The lower mode evades through the left side (a restriction: the plan really evades), the
+        upper mode through the right side (a relaxation: no evading plan is cut off). Each is a
+        disjunction over K branches, and <u_k, v> = <u_k, x> because u_k sums to zero."""
+        L, z, mg = r["lookback"], r["z"], self.mg
+        for m in range(12):
+            cur = self.S_month(r["grp"], m)
+            months = [m - j for j in range(1, L + 1)]
+            if r["baseline"] == "fixed":
+                months = [-j for j in range(1, L + 1)]
+            if all(p < 0 for p in months):  # baseline is history: exact threshold
+                xs = [self.S_month(r["grp"], p) for p in months]
+                self.prob += cur <= max(r["X"], sum(xs) / L + z * sample_sd(xs)) - mg
+                continue
+            assert L == 3, "a rolling standard-deviation baseline is implemented for 3 months"
+            xs = [self.S_month(r["grp"], p) for p in months]
+            mean = pulp.lpSum(xs) / L
+            K = ZSCORE_DIRS
+            c = z / math.sqrt(2) / (math.cos(math.pi / K) if self.mode == "upper" else 1)
+            e1 = (1 / math.sqrt(2), -1 / math.sqrt(2), 0.0)
+            e2 = (1 / math.sqrt(6), 1 / math.sqrt(6), -2 / math.sqrt(6))
+            branches = [[(cur, r["X"] - mg)]]
+            for k in range(K):
+                ph = 2 * math.pi * k / K
+                u = [math.cos(ph) * a + math.sin(ph) * b for a, b in zip(e1, e2)]
+                branches.append([(cur - mean - c * pulp.lpSum(ui * x for ui, x in zip(u, xs)), -mg)])
+            self._any(branches)
+
     def _windows(self, r):
         """(periods, history days) for each evaluation of the rule."""
         n = len(self.grid)
@@ -187,6 +246,10 @@ class GridMILP:
         if ty == "single_txn":
             for i in range(len(self.grid)):
                 P += self.S(r["grp"], [i]) <= (r["X"] - mg / 100) * self.N(r["grp"], [i])
+            return
+        if ty == "amount_zscore":
+            assert r["window"] == "month", "amount_zscore is monthly only"
+            self._zscore(r)
             return
         if ty == "amount_growth":
             assert r["window"] == "month", "amount_growth is monthly only"

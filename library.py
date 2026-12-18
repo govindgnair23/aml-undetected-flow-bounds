@@ -49,9 +49,13 @@ BAND_LOW = 8_000  # lower edge of the structuring band; the upper edge is CTR_LI
 #   amount_count  : sum(grp) > X  AND  count(grp) >= k
 #   amount_share  : sum(num) > X  AND  sum(num)/sum(den) > p
 #   amount_growth : sum(grp) > X  AND  sum(grp) > (1+g) * mean(sum(grp) over prior `lookback` months)
+#   amount_zscore : sum(grp) > X  AND  sum(grp) > mean + z * sd of the baseline months (sample sd);
+#                   baseline "rolling" = the previous `lookback` months (the customer's own recent
+#                   activity, which they control), "fixed" = the `lookback` months before the
+#                   horizon (a profile set at the start of the year)
 #   flow_through  : sum(x_on) > X AND  sum(dst) >= p * sum(src)      (x_on is "src" or "dst")
-# Window: "month" unless the rule sets `window` to a number of days (rolling). amount_growth is
-# monthly only. single_txn looks at each transaction, so its window does not matter.
+# Window: "month" unless the rule sets `window` to a number of days (rolling). amount_growth and
+# amount_zscore are monthly only. single_txn looks at each transaction, so its window does not matter.
 # Run schedule (rolling rules only, field `runs`): the days on which the rule is evaluated, each
 # time over the W days ending on that day (that day included):
 #   "daily"            every day
@@ -138,6 +142,12 @@ def _rules(t):
              grp="OUT", X=t["R17"][0], k=t["R17"][1], window=1,
              text=f"Outgoing payments in one day total more than {m(t['R17'][0])} across "
                   f"{t['R17'][1]} or more payments."),
+        # ---- standard-deviation rule ----
+        dict(id="R18", name="Statistical outlier in high-risk activity", type="amount_zscore",
+             grp="HR", X=t["R18"][0], z=t["R18"][1], lookback=3, baseline="rolling",
+             text=f"Wires to high-risk jurisdictions in a calendar month total more than "
+                  f"{m(t['R18'][0])} and exceed the average of the previous 3 months by more than "
+                  f"{t['R18'][1]:g} standard deviations of those months."),
     ]
 
 
@@ -148,7 +158,7 @@ SEGMENTS = {
             "R05": (20_000, 0.90), "R06": (25_000, 5), "R07": (10_000, 3), "R08": (20_000, 2.0),
             "R09": (5_000, 0.50), "R10": (20_000, 15), "R11": 50_000,
             "R12": 3, "R13": (7_500, 2), "R14": (8_000, 2), "R15": (10_000, 0.80),
-            "R16": (15_000, 3), "R17": (5_000, 2),
+            "R16": (15_000, 3), "R17": (5_000, 2), "R18": (5_000, 3),
         },
         # Envelope: what a plausible customer of this segment can do (assumptions, not rules).
         envelope=dict(in_cap=30_000, cash_cap=15_000, count_cap=150, ctr_avoid=True, opening_balance=0),
@@ -162,7 +172,7 @@ SEGMENTS = {
             "R05": (150_000, 0.90), "R06": (200_000, 10), "R07": (50_000, 10), "R08": (150_000, 2.0),
             "R09": (25_000, 0.50), "R10": (200_000, 40), "R11": 250_000,
             "R12": 3, "R13": (30_000, 5), "R14": (40_000, 2), "R15": (75_000, 0.80),
-            "R16": (100_000, 5), "R17": (40_000, 4),
+            "R16": (100_000, 5), "R17": (40_000, 4), "R18": (25_000, 3),
         },
         envelope=dict(in_cap=300_000, cash_cap=100_000, count_cap=600, ctr_avoid=True, opening_balance=0),
         history={"HR": [0, 0, 0], "FW": [20_000, 18_000, 22_000], "DOM": [110_000, 120_000, 115_000],
@@ -174,7 +184,7 @@ SEGMENTS = {
             "R05": (500_000, 0.90), "R06": (500_000, 10), "R07": (50_000, 5), "R08": (600_000, 2.0),
             "R09": (25_000, 0.50), "R10": (500_000, 30), "R11": 500_000,
             "R12": 3, "R13": (20_000, 2), "R14": (80_000, 2), "R15": (250_000, 0.80),
-            "R16": (250_000, 5), "R17": (150_000, 3),
+            "R16": (250_000, 5), "R17": (150_000, 3), "R18": (50_000, 3),
         },
         envelope=dict(in_cap=1_500_000, cash_cap=50_000, count_cap=200, ctr_avoid=True, opening_balance=0),
         history={"HR": [10_000, 0, 15_000], "FW": [100_000, 80_000, 120_000], "DOM": [150_000, 160_000, 140_000],
@@ -187,10 +197,13 @@ CTR_LIMIT = 10_000  # with ctr_avoid, cash deposited in one day stays strictly b
                     # (a currency transaction report aggregates a business day's cash)
 
 
-def library(segment, schedule="daily"):
+def library(segment, schedule="daily", baseline=None):
+    """baseline: override the standard-deviation rules' baseline ("rolling" or "fixed")."""
     rules = _rules(SEGMENTS[segment]["thresholds"])
     for r in rules:
         r.setdefault("window", "month")
+        if baseline and r["type"] == "amount_zscore":
+            r["baseline"] = baseline
         if r["window"] != "month":
             r["runs"] = SCHEDULES[schedule].get(r["id"], "daily")
     return rules
@@ -294,6 +307,11 @@ def reading(r):
     if ty == "amount_growth":
         return (f"sum({r['grp']}) > {r['X']:,} AND sum({r['grp']}) > {1 + r['g']:.2f} x mean of the "
                 f"previous {r['lookback']} calendar months")
+    if ty == "amount_zscore":
+        base = (f"the previous {r['lookback']} calendar months" if r["baseline"] == "rolling" else
+                f"the {r['lookback']} calendar months before the year (fixed profile)")
+        return (f"sum({r['grp']}) > {r['X']:,} AND sum({r['grp']}) > mean + {r['z']:g} x sample sd of "
+                f"{base}")
     if ty == "flow_through":
         return (f"sum({r[r['x_on']]}) > {r['X']:,} AND sum({r['dst']}) >= {r['p']:.0%} x sum({r['src']}), "
                 f"over the {per}")
@@ -306,6 +324,9 @@ ASSUMPTIONS = {
     "amount_count": "Counts transactions, not counterparties; 'more than' is strict, 'or more' is not.",
     "amount_share": "A month with no outgoing payments has share 0, so it cannot alert.",
     "amount_growth": "Previous months come from the customer's history before the year starts.",
+    "amount_zscore": "Sample standard deviation (divide by n-1); 'previous 3 months' is recomputed every "
+                     "month (rolling), not a profile fixed in advance; sd 0 means any amount above X "
+                     "and the mean alerts.",
     "flow_through": "Funds received and sent in the same window, in any order; no matching of dollars.",
 }
 

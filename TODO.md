@@ -2,11 +2,13 @@
 
 ## Richer aggregates
 - [ ] Define zero-denominator behaviour explicitly for every ratio rule (e.g. no outflows means share = 0).
-- [ ] Standard-deviation rules ("current > mean + k × std dev of prior N periods"):
-  - [ ] history fixed (before the horizon or an assumed profile): encode as a plain threshold;
-  - [ ] history controlled by the adversary: non-linear. Bound it with a relaxation and a witness, using a
-        non-linear solver or a piecewise approximation. Quantify the "noisy history" evasion, where
-        alternating big and small periods inflate the std dev and raise the threshold.
+- [x] Standard-deviation rules ("current > mean + z × std dev of prior N periods"):
+  - [x] history fixed (before the horizon or an assumed profile): encoded as a plain threshold;
+  - [x] history controlled by the adversary (rolling 3 months): bracketed by measuring the deviation
+        vector along 24 directions, a restriction for the witness and a relaxation for the bound.
+        Quantified: the customer trains the baseline with a steady ramp (see `report.md`).
+  - [ ] rolling baselines longer than 3 months (directions on a sphere, or a non-linear solver);
+  - [ ] daily or weekly standard-deviation rules, and a floor on the sd (some systems use one).
 - [ ] Inflow questions are bounded only by the envelope in this library: add inbound rules (e.g. inbound
       wires from high-risk jurisdictions) and report which questions no rule bounds.
 - [ ] Distinct counts (counterparties, countries) and largest-transaction aggregates.

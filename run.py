@@ -9,6 +9,7 @@ For each segment:
   6. envelope sweep (B as the customer's available inflow changes)
   7. other questions: total sent out, received, deposited in cash (and flow-through)
   8. run schedules: the same questions with the rolling rules run weekly or at month end
+  9. standard-deviation rule: rolling against fixed baseline, and other values of z
 Every figure is a range [lower, upper]; one number means the two bounds meet.
 
   python3 run.py                     everything (about 1.5 hours on 4 cores)
@@ -32,6 +33,8 @@ SENS_TIME = 45 * SCALE    # seconds per solve for sensitivity runs
 SENS_PATTERNS = (36, 48)
 Q_TIME = 90 * SCALE  # seconds per solve for the other questions and schedules
 QUESTIONS = ("HR", "OUT", "IN", "CASH")  # flow-through equals OUT here (see the report)
+# (baseline, z) for the standard-deviation study; z None keeps the segment's own value
+ZSCORE_CASES = (("none", None), ("fixed", None), ("rolling", 2), ("rolling", 4))
 
 
 def money(x):
@@ -54,7 +57,7 @@ def rng(lo, up):
 def tighten(rule):
     """Variants of a rule with one threshold tightened by ~10%."""
     out = []
-    for key in ("X", "k", "p", "g"):
+    for key in ("X", "k", "p", "g", "z"):
         if key not in rule or (key == "X" and rule["X"] == 0):
             continue
         r = copy.deepcopy(rule)
@@ -65,7 +68,7 @@ def tighten(rule):
             label = f"k {rule['k']} -> {r['k']}"
         else:
             r[key] = rule[key] * 0.9
-            fmt = (lambda v: f"{v:,.0f}") if key == "X" else (lambda v: f"{v:.0%}")
+            fmt = {"X": lambda v: f"{v:,.0f}", "z": lambda v: f"{v:g}"}.get(key, lambda v: f"{v:.0%}")
             label = f"{key} {fmt(rule[key])} -> {fmt(r[key])}"
         out.append((label, r))
     return out
@@ -99,6 +102,16 @@ def job(args):
         rules = library(seg, sched)
         res = bounds(rules, env, h, check=checker(rules, seg), time_limit=Q_TIME, threads=1,
                      objective=obj, patterns=patterns_for(obj), block=True)
+        return (kind, seg, payload, (res["lower"], res["upper"]))
+    elif kind == "zscore":  # the standard-deviation rule with another baseline or z, or without it
+        baseline, z = payload
+        rules = library(seg, baseline=baseline if baseline != "none" else None)
+        if baseline == "none":
+            rules = [r for r in rules if r["type"] != "amount_zscore"]
+        for r in rules:
+            if r["type"] == "amount_zscore" and z is not None:
+                r["z"] = z
+        res = bounds(rules, env, h, check=checker(rules, seg), time_limit=Q_TIME, threads=1, block=True)
         return (kind, seg, payload, (res["lower"], res["upper"]))
     elif kind == "rules_only":
         res = rules_only(rules, h, check=checker(rules, seg), **kw)
@@ -136,6 +149,9 @@ def main():
             for sched in SCHEDULES:
                 if (obj, sched) != ("HR", "daily"):
                     jobs.append(("question", seg, (obj, sched)))
+    for seg in segs:  # 9. standard-deviation rule
+        for payload in ZSCORE_CASES:
+            jobs.append(("zscore", seg, payload))
     for seg in segs if sensitivity else []:
         jobs.append(("rules_only", seg, None))
         for r in library(seg):
@@ -196,7 +212,8 @@ def write_report(segs, main_res, monthly_only, by, raw, secs, sensitivity=True):
     w("# Undetected flow to high-risk jurisdictions: prototype results\n")
     w("Question: over 12 months, how much can one customer in a segment send to high-risk "
       "jurisdictions without any rule in the library alerting?\n")
-    w("The library has 17 rules: 11 evaluated per calendar month and 6 daily or rolling-window rules "
+    w("The library has 18 rules: 12 evaluated per calendar month (one of them a standard-deviation rule) "
+      "and 6 daily or rolling-window rules "
       "(structuring, cash velocity, high-risk wire velocity, rapid movement and high-risk activity over "
       "rolling 7 and 30 days, and a daily outbound spike). Thresholds, envelopes and histories are "
       "illustrative (see `library.py`); `RULES.md` sets each rule's wording beside the model's reading "
@@ -207,7 +224,7 @@ def write_report(segs, main_res, monthly_only, by, raw, secs, sensitivity=True):
       f"${EXACT_TOL}, the safety margins kept below each threshold).\n")
 
     w("## Summary\n")
-    w("| Segment | B: all 17 rules | B: 11 monthly rules only | B: rules only, no envelope | Witness alerts | Monthly inflow assumed |")
+    w("| Segment | B: all 18 rules | B: 12 monthly rules only | B: rules only, no envelope | Witness alerts | Monthly inflow assumed |")
     w("|---|---|---|---|---|---|")
     for seg in segs:
         m, res = main_res[seg], main_res[seg]["res"]
@@ -216,6 +233,7 @@ def write_report(segs, main_res, monthly_only, by, raw, secs, sensitivity=True):
           f"{len(m['alerts'])} | {money(SEGMENTS[seg]['envelope']['in_cap'])} |")
     w("")
     write_questions(w, segs, by)
+    write_zscore(w, segs, main_res, by)
 
     for seg in segs:
         s, m = SEGMENTS[seg], main_res[seg]
@@ -305,6 +323,15 @@ def write_report(segs, main_res, monthly_only, by, raw, secs, sensitivity=True):
                 slo, bup = q[(small, "daily")][0], q[(big, "daily")][1]
                 if slo is not None and bup < slo - EXACT_TOL:
                     bad.append(f"{seg}: {small} at least {money(slo)} but {big} at most {money(bup)}")
+        z = by[("zscore", seg)]
+        main = (main_res[seg]["res"]["lower"], main_res[seg]["res"]["upper"])
+        seq = [z[("rolling", 2)], main, z[("rolling", 4)], z[("none", None)]]  # B can only rise
+        for (alo, _), (_, bup) in zip(seq, seq[1:]):
+            if alo is not None and bup < alo - EXACT_TOL:
+                bad.append(f"{seg}: standard-deviation rule: B not monotone in z ({money(alo)} then at most {money(bup)})")
+        for key, (vlo, _) in z.items():
+            if vlo is None:
+                bad.append(f"{seg}: standard-deviation case {key}: no verified plan found")
     for seg in segs if sensitivity else []:
         lo, up = main_res[seg]["res"]["lower"], main_res[seg]["res"]["upper"]
         for rid, (dlo, dup) in by[("drop", seg)].items():
@@ -388,6 +415,49 @@ def write_questions(w, segs, by):
         for obj in QUESTIONS:
             w(f"| {seg} | {OBJECTIVES[obj]} | " + " | ".join(rng(*q[(obj, s)]) for s in SCHEDULES) + " |")
     w("")
+
+
+def write_zscore(w, segs, main_res, by):
+    r18 = {seg: next(r for r in library(seg) if r["type"] == "amount_zscore") for seg in segs}
+    rid = r18[segs[0]]["id"]
+    w("## Standard-deviation rule\n")
+    w(f"{rid} alerts when a month's wires to high-risk jurisdictions exceed both X and the mean of the "
+      "previous 3 months plus z sample standard deviations of those months. As written, the baseline "
+      "is **rolling**: the customer's own recent months, which the customer controls. A **fixed** "
+      "baseline takes the 3 months before the year instead, like a profile set at onboarding or "
+      "review. B is the headline question (sent to high-risk jurisdictions).\n")
+    w(f"| Segment | X | Without {rid} | Rolling, z = 2 | Rolling, z = 3 (library) | Rolling, z = 4 | Fixed, z = 3 |")
+    w("|---|---|---|---|---|---|---|")
+    for seg in segs:
+        z = by[("zscore", seg)]
+        main = (main_res[seg]["res"]["lower"], main_res[seg]["res"]["upper"])
+        w(f"| {seg} | {money(r18[seg]['X'])} | {rng(*z[('none', None)])} | {rng(*z[('rolling', 2)])} | "
+          f"**{rng(*main)}** | {rng(*z[('rolling', 4)])} | {rng(*z[('fixed', None)])} |")
+    w("")
+    w("A rolling baseline can be trained: the customer raises the amount month by month, and each "
+      "month stays inside the band set by the months before it. The headline witness for the largest "
+      "segment does exactly that:\n")
+    seg = segs[-1]
+    r, months = r18[seg], main_res[seg]["res"]["months"]
+    hist = history(seg)
+    series = list(hist["HR"]) + [x["HR"] for x in months]
+    off = len(hist["HR"])
+    w(f"| Month ({seg}) | To high-risk | Mean of previous 3 | Sd of previous 3 | Alert level: mean + {r['z']:g} sd | Above X? |")
+    w("|---|---|---|---|---|---|")
+    for m in range(12):
+        prev = series[off + m - 3: off + m]
+        mean = sum(prev) / 3
+        sd = (sum((x - mean) ** 2 for x in prev) / 2) ** 0.5
+        cur = series[off + m]
+        w(f"| {m + 1} | {money(cur)} | {money(mean)} | {money(sd)} | {money(mean + r['z'] * sd)} | "
+          f"{'yes' if cur > r['X'] else 'no'} |")
+    w("")
+    w("How the bound handles the standard deviation: for 3 months the deviations from their mean lie "
+      "in a plane, and the sd is their length divided by the square root of 2. The model measures that "
+      "length along 24 directions around the circle. The largest of those measurements never exceeds "
+      "the true length (so the witness is a real evasion) and is within cos(7.5°) = 99.1% of it (so the "
+      "upper bound divides by that factor and stays proven). A 3-month window is the only one "
+      "implemented; longer ones need directions on a sphere.\n")
 
 
 def _window(r):

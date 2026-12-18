@@ -7,6 +7,7 @@ plays in the Lean plan), and a first differential test of the encoding.
 The engine sees one CASH channel. Whether a deposit counts as a structuring-band deposit
 (CASHB) is decided here from its amount, not taken from the model's channel split.
 """
+import math
 from dataclasses import dataclass
 
 from library import (BAND_LOW, CTR_LIMIT, DAYS, GROUPS, MONTH_DAYS, MONTH_OF_DAY, MONTH_START, daily_history,
@@ -93,7 +94,7 @@ def evaluate(rules, txns, history, ctr_avoid=True):
     for r in rules:
         esc = escapes.setdefault(r["id"], {})
         ty = r["type"]
-        if r["window"] == "month" or ty in ("single_txn", "amount_growth"):
+        if r["window"] == "month" or ty in ("single_txn", "amount_growth", "amount_zscore"):
             periods = [(m, list(month_days(m)), 0) for m in range(12)]
             if ty == "single_txn":
                 periods = [(d, [d], 0) for d in range(DAYS)]
@@ -120,6 +121,17 @@ def evaluate(rules, txns, history, ctr_avoid=True):
                 cur = month_tot(r["grp"], key)
                 conds = {f"{r['grp']} total <= {r['X']:,}": cur > r["X"],
                          f"{r['grp']} growth <= {r['g']:.0%} over {r['lookback']}m mean": cur > (1 + r["g"]) * base}
+            elif ty == "amount_zscore":
+                L = r["lookback"]
+                prior = [key - j for j in range(1, L + 1)] if r["baseline"] == "rolling" else \
+                        [-j for j in range(1, L + 1)]
+                xs = [month_tot(r["grp"], p) for p in prior]
+                mean = sum(xs) / L
+                sd = math.sqrt(sum((x - mean) ** 2 for x in xs) / (L - 1))
+                cur = month_tot(r["grp"], key)
+                base = "previous 3 months" if r["baseline"] == "rolling" else "profile"
+                conds = {f"{r['grp']} total <= {r['X']:,}": cur > r["X"],
+                         f"{r['grp']} <= mean + {r['z']:g} sd ({base})": cur > mean + r["z"] * sd}
             elif ty == "flow_through":
                 src, dst = tot(r["src"], days, h), tot(r["dst"], days, h)
                 conds = {f"{r[r['x_on']]} total <= {r['X']:,}": tot(r[r["x_on"]], days, h) > r["X"],

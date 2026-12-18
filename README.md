@@ -10,7 +10,7 @@ table. Each headline witness plan, as dated transactions, is in [`witness/`](wit
 
 | File | Role |
 |---|---|
-| `library.py` | Rule library (17 rules, as data, with their source wording), segment thresholds, envelopes, history, calendar, run schedules, questions |
+| `library.py` | Rule library (18 rules, as data, with their source wording), segment thresholds, envelopes, history, calendar, run schedules, questions |
 | `model.py` | MILP models that bracket B: a relaxation for the upper bound, a restriction for the witness |
 | `engine.py` | Independent rule engine that replays a witness transaction by transaction |
 | `run.py` | Runs all segments, questions, schedules and sensitivity analyses, and writes `report.md` and `witness/` |
@@ -29,7 +29,7 @@ python3 signoff.py
 python3 run.py
 ```
 
-A full run takes about 1.5 hours on 4 cores. `python3 run.py --skip-sensitivity` skips the
+A full run takes about 1.5 hours on 4 cores (95 minutes last time). `python3 run.py --skip-sensitivity` skips the
 per-rule sensitivity analyses, and `AML_TIME_SCALE=0.1` shortens every solve for a smoke test.
 
 ## Rules, windows and the envelope
@@ -47,6 +47,7 @@ in the next year still see the last days of this year, so year-end activity is n
 | `amount_count` | total > X and count ≥ k (X = 0 means any amount) |
 | `amount_share` | total > X and share of another group > p |
 | `amount_growth` | total > X and total > (1+g) × mean of the prior months (monthly only) |
+| `amount_zscore` | total > X and total > mean + z × sample sd of a 3-month baseline: the previous 3 months (rolling) or the 3 months before the year (fixed) (monthly only) |
 | `flow_through` | total > X and outflow ≥ p × inflow |
 
 Cash deposits between $8,000 and $10,000 form their own group (`CASHB`), which the
@@ -82,6 +83,11 @@ bounds in minutes. So B is bracketed instead:
 - **Lower bound, from a restriction.** Transactions are allowed only on evenly spaced slot
   days, every real window is still checked, and amounts stay $1 clear of each threshold. The
   plan is replayed through `engine.py`, and a plan that raises any alert is discarded.
+
+A rolling standard-deviation baseline is not linear in the plan. With 3 baseline months the
+deviations from their mean lie in a plane, so the sd is bracketed by measuring their length
+along 24 directions: the witness uses a measurement that never exceeds the true sd, and the
+relaxation one that never falls below it (dividing by cos 7.5°). Both stay MILPs.
 
 When the two meet, B is known. This split also suits the Lean plan: the relaxation is the
 soundness side, and the witness is the tightness side.
