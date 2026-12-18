@@ -1,20 +1,30 @@
-"""Independent rule engine: evaluates the library on a concrete list of transactions.
+"""Independent rule engine: evaluates the library on a concrete list of dated transactions.
 
-It shares nothing with the MILP encoding except the rule definitions in library.py, so it acts
-as the check that a witness really triggers no alert (the role `decide` plays in the Lean plan),
-and as a first differential test of the encoding.
+It shares nothing with the MILP encoding except the rule definitions and calendar in
+library.py, so it is the check that a witness really triggers no alert (the role `decide`
+plays in the Lean plan), and a first differential test of the encoding.
+
+The engine sees one CASH channel. Whether a deposit counts as a structuring-band deposit
+(CASHB) is decided here from its amount, not taken from the model's channel split.
 """
 from dataclasses import dataclass
 
-from library import GROUPS, CTR_LIMIT
+from library import BAND_LOW, CTR_LIMIT, DAYS, GROUPS, MONTH_DAYS, MONTH_OF_DAY, MONTH_START, daily_history
+
+# engine-side channel -> the base groups it feeds (cash is classified by amount below)
+BASE = {"HR": "HR", "FW": "FW", "DOM": "DOM", "ELEC": "ELEC"}
+NAME = {"CASHB": "band deposits"}  # how groups read in escape labels
 
 
 @dataclass
 class Txn:
-    month: int
-    day: int
-    channel: str
+    day: int            # 0 = 1 January
+    channel: str        # HR, FW, DOM, CASH, ELEC
     amount_cents: int
+
+    @property
+    def month(self):
+        return MONTH_OF_DAY[self.day]
 
 
 def split_cents(total_cents, n):
@@ -23,74 +33,100 @@ def split_cents(total_cents, n):
     return [q + 1] * r + [q] * (n - r)
 
 
-def witness_transactions(months):
+def witness_transactions(days):
+    """Turn per-day channel totals and counts into individual transactions."""
     txns = []
-    for t, m in enumerate(months):
-        for c in ("HR", "FW", "DOM", "CASH", "ELEC"):
-            n, cents = m[f"n{c}"], int(round(m[c] * 100))
+    for d, row in enumerate(days):
+        for c in ("HR", "FW", "DOM", "CASHB", "CASHL", "ELEC"):
+            n, cents = row[f"n{c}"], int(round(row[c] * 100))
             if n == 0 or cents == 0:
                 continue
-            for i, a in enumerate(split_cents(cents, n)):
-                txns.append(Txn(t, 1 + (i * 28) // n, c, a))
+            ch = "CASH" if c.startswith("CASH") else c
+            txns.extend(Txn(d, ch, a) for a in split_cents(cents, n))
     return txns
 
 
-def evaluate(rules, txns, history, horizon, ctr_avoid=True):
+def groups_of(t):
+    """Every group a transaction belongs to, classifying cash deposits by amount."""
+    base = BASE.get(t.channel)
+    if base is None:
+        base = "CASHB" if BAND_LOW * 100 <= t.amount_cents < CTR_LIMIT * 100 else "CASHL"
+    return [g for g, members in GROUPS.items() if base in members]
+
+
+def evaluate(rules, txns, history, ctr_avoid=True):
     """Return (alerts, escapes, issues).
-    alerts:  list of (rule_id, month) that fire
-    escapes: {rule_id: {condition_label: months}} showing which condition was false
-    issues:  envelope breaches found in the transactions (e.g. CTR-size cash)"""
-    # monthly totals in dollars and counts, from the transactions only
-    tot = {(c, t): 0 for c in GROUPS for t in range(horizon)}
-    cnt = dict(tot)
-    mx = dict(tot)
-    for x in txns:
-        for g, members in GROUPS.items():
-            if x.channel in members:
-                tot[(g, x.month)] += x.amount_cents
-                cnt[(g, x.month)] += 1
-                mx[(g, x.month)] = max(mx[(g, x.month)], x.amount_cents)
+    alerts:  list of (rule_id, period) that fire (period = month index or day index)
+    escapes: {rule_id: {condition_label: [periods]}} showing which condition was false
+    issues:  envelope breaches found in the transactions"""
+    day_tot, day_cnt, day_max = {}, {}, {}
+    for t in txns:
+        for g in groups_of(t):
+            k = (g, t.day)
+            day_tot[k] = day_tot.get(k, 0) + t.amount_cents
+            day_cnt[k] = day_cnt.get(k, 0) + 1
+            day_max[k] = max(day_max.get(k, 0), t.amount_cents)
 
-    def S(g, t):  # dollars
-        if t < 0:
-            return sum(history[c][len(history[c]) + t] for c in GROUPS[g])
-        return tot[(g, t)] / 100
+    def tot(g, days, hist_days=0):  # dollars
+        s = sum(day_tot.get((g, d), 0) for d in days) / 100
+        return s + hist_days * sum(daily_history(history, c) for c in GROUPS[g])
 
-    alerts, escapes, issues = [], {}, []
+    def cnt(g, days):
+        return sum(day_cnt.get((g, d), 0) for d in days)
+
+    def month_days(m):
+        return range(MONTH_START[m], MONTH_START[m] + MONTH_DAYS[m])
+
+    def month_tot(g, m):
+        if m < 0:
+            return sum(history[c][len(history[c]) + m] for c in GROUPS[g])
+        return tot(g, month_days(m))
+
+    issues = []
     if ctr_avoid:
-        for x in txns:
-            if x.channel == "CASH" and x.amount_cents >= CTR_LIMIT * 100:
-                issues.append(f"cash txn of {x.amount_cents/100:,.2f} in month {x.month+1} reaches CTR limit")
+        for d in range(DAYS):
+            if day_tot.get(("CASH", d), 0) >= CTR_LIMIT * 100:
+                issues.append(f"cash of {day_tot[('CASH', d)] / 100:,.2f} on day {d + 1} reaches the CTR limit")
 
+    alerts, escapes = [], {}
     for r in rules:
         esc = escapes.setdefault(r["id"], {})
-        for t in range(horizon):
-            ty = r["type"]
+        ty = r["type"]
+        if r["window"] == "month" or ty in ("single_txn", "amount_growth"):
+            periods = [(m, list(month_days(m)), 0) for m in range(12)]
             if ty == "single_txn":
-                conds = {f"no single {r['grp']} txn > {r['X']:,}": mx[(r["grp"], t)] / 100 > r["X"]}
+                periods = [(d, [d], 0) for d in range(DAYS)]
+        else:
+            W = r["window"]
+            periods = [(d, list(range(max(0, d - W + 1), d + 1)), max(0, W - 1 - d)) for d in range(DAYS)]
+        for key, days, h in periods:
+            if ty == "single_txn":
+                biggest = max((day_max.get((r["grp"], d), 0) for d in days), default=0) / 100
+                conds = {f"no single {r['grp']} txn > {r['X']:,}": biggest > r["X"]}
             elif ty == "amount_count":
-                conds = {f"{r['grp']} total <= {r['X']:,}": S(r["grp"], t) > r["X"],
-                         f"{r['grp']} count < {r['k']}": cnt[(r["grp"], t)] >= r["k"]}
+                g = NAME.get(r["grp"], r["grp"])
+                amount_label = f"no {g}" if r["X"] == 0 else f"{g} total <= {r['X']:,}"
+                conds = {amount_label: tot(r["grp"], days, h) > r["X"],
+                         f"{g} count < {r['k']}": cnt(r["grp"], days) >= r["k"]}
             elif ty == "amount_share":
-                num, den = S(r["num"], t), S(r["den"], t)
+                num, den = tot(r["num"], days, h), tot(r["den"], days, h)
                 share = num / den if den > 0 else 0.0
                 conds = {f"{r['num']} total <= {r['X']:,}": num > r["X"],
                          f"{r['num']} share of {r['den']} <= {r['p']:.0%}": share > r["p"]}
             elif ty == "amount_growth":
-                base = sum(S(r["grp"], t - j) for j in range(1, r["lookback"] + 1)) / r["lookback"]
-                cur = S(r["grp"], t)
+                base = sum(month_tot(r["grp"], key - j) for j in range(1, r["lookback"] + 1)) / r["lookback"]
+                cur = month_tot(r["grp"], key)
                 conds = {f"{r['grp']} total <= {r['X']:,}": cur > r["X"],
                          f"{r['grp']} growth <= {r['g']:.0%} over {r['lookback']}m mean": cur > (1 + r["g"]) * base}
             elif ty == "flow_through":
-                src, dst = S(r["src"], t), S(r["dst"], t)
-                conds = {f"{r[r['x_on']]} total <= {r['X']:,}": S(r[r["x_on"]], t) > r["X"],
+                src, dst = tot(r["src"], days, h), tot(r["dst"], days, h)
+                conds = {f"{r[r['x_on']]} total <= {r['X']:,}": tot(r[r["x_on"]], days, h) > r["X"],
                          f"{r['dst']} < {r['p']:.0%} of {r['src']}": dst >= r["p"] * src}
             else:
                 raise ValueError(ty)
             if all(conds.values()):
-                alerts.append((r["id"], t))
+                alerts.append((r["id"], key))
             else:
-                # label the month by the first condition that is false (the escape route used)
                 label = next(k for k, v in conds.items() if not v)
-                esc.setdefault(label, []).append(t + 1)
+                esc.setdefault(label, []).append(key)
     return alerts, escapes, issues

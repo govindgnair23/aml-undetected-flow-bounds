@@ -1,169 +1,300 @@
-"""MILP: maximise flow to high-risk jurisdictions over the horizon, subject to no rule alerting.
+"""Bounds on B, the most a customer can send to high-risk jurisdictions in a year with no alert.
 
-Each "alert when A and B" rule becomes "A false OR B false", encoded with one binary per
-rule-month (big-M, with M computed from variable bounds). The adversary picks splits, so a
-per-transaction threshold X over n transactions is evaded iff the total is at most X*n.
+The exact problem lives on a grid of 365 days: every rolling window ending on every day must
+stay quiet. Solving it directly is out of reach for MILP and CP-SAT solvers alike, so B is
+bracketed by two easier MILPs (HiGHS) built from the same code:
 
-Solve in three passes:
-  1. maximise B = sum of HR outflows;
-  2. holding B, minimise total inflow (the least cover needed to move B);
-  3. fix every integer at its value and re-solve the LP, so the witness is free of
-     integrality-tolerance noise.
+UPPER bound - a relaxation, on a coarse grid of periods:
+  * month grid (12 periods) or block grid (the year cut at every week and month boundary);
+  * monthly rules and the envelope are exact; a rolling rule is checked only on unions of whole
+    periods: for monotone rules (amount_count) every union spanning at most W days, since it
+    lies inside a real window; for share and flow-through rules only unions spanning exactly
+    W days; daily limits are summed over each period;
+  * amounts are real numbers and strict inequalities become non-strict.
+  Each step only removes constraints, so the optimum is >= B. HiGHS proves the month grid in
+  seconds; the block grid is tighter but slower, so it is used when time allows.
+
+LOWER bound - a restriction, on slot days:
+  * the adversary may transact only on a fixed set of evenly spaced slot days;
+  * every real window ending on every day of the year is checked exactly, and amounts stay
+    MARGIN dollars clear of each threshold so the plan survives rounding to cents.
+  The optimum is a concrete plan, replayed transaction by transaction by engine.py: B >= it.
+
+When the two meet (to within the margins), B is known.
+
+Each "alert when A and B" rule becomes "A false OR B false": one binary per rule-period with
+big-M constants computed from variable bounds. The adversary picks splits, so a per-transaction
+threshold X over n transactions is evaded iff the period total is at most X*n.
 """
 import pulp
 
-from library import CHANNELS, CTR_LIMIT, GROUPS, HORIZON, IN_CH, OUT_CH
+from library import (BAND_LOW, CHANNELS, CTR_LIMIT, DAYS, GROUPS, MONTH_DAYS, MONTH_OF_DAY,
+                     MONTH_START, daily_history)
 
-MARGIN = 1.0       # dollars kept below a threshold, so rounding to cents cannot trip it
-MIN_TXN = 10.0     # smallest transaction the model may create
+MIN_TXN = 10                 # lower mode: smallest transaction a witness may contain, in dollars
+MARGIN = 1.0                 # lower mode: dollars kept clear of each threshold
 RULES_ONLY_CAP = 10_000_000  # stand-in for "no envelope" (per month)
-GAP = 1e-4         # relative optimality gap: B is proven to within 0.01%
-TIME_LIMIT = 60    # seconds per solver pass; a pass that hits it is marked as not proven
+GAP = 1e-6                   # relative optimality gap given to HiGHS
+SLOT_PATTERNS = (36, 40, 48, 52)  # evenly spaced slot days per year tried for the lower bound
+MONOTONE = {"amount_count"}  # alert condition can only become true as the window grows
+EXACT_TOL = 100              # dollars: bounds closer than this are reported as exact
 
 
-class Model:
-    def __init__(self, rules, envelope, history, horizon=HORIZON):
-        self.rules, self.env, self.hist, self.T = rules, envelope, history, horizon
-        self.prob = pulp.LpProblem("undetected_flow", pulp.LpMaximize)
+def month_grid():
+    return [(MONTH_START[m], MONTH_DAYS[m]) for m in range(12)]
+
+
+def block_grid():
+    cuts = sorted(set(range(0, DAYS, 7)) | set(MONTH_START) | {DAYS})
+    return [(a, b - a) for a, b in zip(cuts, cuts[1:])]
+
+
+def slot_grid(n):
+    return [(d, 1) for d in sorted({(j * DAYS) // n for j in range(n)})]
+
+
+class GridMILP:
+    def __init__(self, rules, envelope, history, grid, mode):
+        assert mode in ("upper", "lower")
+        self.grid, self.hist, self.mode = grid, history, mode
+        self.mg = MARGIN if mode == "lower" else 0.0
+        self.month_of = [MONTH_OF_DAY[a] for a, _ in grid]
+        self.prob = P = pulp.LpProblem("B", pulp.LpMaximize)
         e = envelope
         in_cap = e["in_cap"] if e["in_cap"] is not None else RULES_ONLY_CAP
         cash_cap = e["cash_cap"] if e["cash_cap"] is not None else RULES_ONLY_CAP
         cnt_cap = e["count_cap"] if e["count_cap"] is not None else 100_000
-        self.in_cap, self.cash_cap, self.cnt_cap = in_cap, cash_cap, cnt_cap
-        cum_ub = in_cap * self.T + e.get("opening_balance", 0)
-        ub = {"HR": cum_ub, "FW": cum_ub, "DOM": cum_ub, "CASH": min(cash_cap, in_cap), "ELEC": in_cap}
+        opening = e.get("opening_balance", 0)
+        ctr = bool(e.get("ctr_avoid"))
+        # strict limits: the upper bound uses their closure, the lower bound stays a cent inside
+        ctr_day = CTR_LIMIT if mode == "upper" else CTR_LIMIT - 0.01
+        below_band = BAND_LOW if mode == "upper" else BAND_LOW - 0.01
+        min_txn = 0 if mode == "upper" else MIN_TXN  # a minimum size only restricts the adversary
+        I = range(len(grid))
 
-        T = range(self.T)
-        self.amt = {c: [pulp.LpVariable(f"amt_{c}_{t}", lowBound=0, upBound=ub[c]) for t in T] for c in CHANNELS}
-        self.cnt = {c: [pulp.LpVariable(f"cnt_{c}_{t}", lowBound=0, upBound=cnt_cap, cat="Integer") for t in T] for c in CHANNELS}
-        self.z = {}
-        P = self.prob
+        def ub(c, i):
+            if c in ("HR", "FW", "DOM"):  # at most everything received so far
+                return in_cap * (self.month_of[i] + 1) + opening
+            if c == "ELEC":
+                return in_cap
+            return min(ctr_day * grid[i][1] if ctr else cash_cap, cash_cap, in_cap)
+
+        self.amt = {c: [pulp.LpVariable(f"a_{c}_{i}", 0, ub(c, i)) for i in I] for c in CHANNELS}
+        self.cnt = {c: [pulp.LpVariable(f"n_{c}_{i}", 0, cnt_cap, cat="Integer") for i in I] for c in CHANNELS}
+        self.k = 0
 
         # ---- envelope ----
-        for t in T:
-            P += self.S("IN", t) <= in_cap, f"env_in_{t}"
-            P += self.amt["CASH"][t] <= cash_cap, f"env_cash_{t}"
-            P += pulp.lpSum(self.cnt[c][t] for c in CHANNELS) <= cnt_cap, f"env_cnt_{t}"
+        for m in range(12):
+            ps = [i for i in I if self.month_of[i] == m]
+            P += self.S("IN", ps) <= in_cap
+            P += self.S("CASH", ps) <= cash_cap
+            P += pulp.lpSum(self.cnt[c][i] for c in CHANNELS for i in ps) <= cnt_cap
+        bal_prev = opening
+        for i in I:
             for c in CHANNELS:
-                P += self.amt[c][t] <= ub[c] * self.cnt[c][t], f"link_hi_{c}_{t}"
-                P += self.amt[c][t] >= MIN_TXN * self.cnt[c][t], f"link_lo_{c}_{t}"
-            if e.get("ctr_avoid"):
-                P += self.amt["CASH"][t] <= (CTR_LIMIT - 0.01) * self.cnt["CASH"][t], f"ctr_{t}"
-            # money out cannot exceed money in so far
-            P += (e.get("opening_balance", 0)
-                  + pulp.lpSum(self.S("IN", s) - self.S("OUT", s) for s in range(t + 1)) >= 0), f"bal_{t}"
+                P += self.amt[c][i] <= ub(c, i) * self.cnt[c][i]
+                P += self.amt[c][i] >= min_txn * self.cnt[c][i]
+            # every CASHB deposit lies in [BAND_LOW, CTR_LIMIT), every CASHL deposit below BAND_LOW
+            P += self.amt["CASHB"][i] >= BAND_LOW * self.cnt["CASHB"][i]
+            P += self.amt["CASHB"][i] <= ctr_day * self.cnt["CASHB"][i]
+            P += self.amt["CASHL"][i] <= below_band * self.cnt["CASHL"][i]
+            if ctr:  # cash in a day below the CTR limit (summed over the period's days)
+                P += self.S("CASH", [i]) <= ctr_day * grid[i][1]
+            # balance never negative (within a period, inflows may come first)
+            bal = pulp.LpVariable(f"bal_{i}", 0)
+            P += bal == bal_prev + self.S("IN", [i]) - self.S("OUT", [i])
+            bal_prev = bal
 
-        # ---- rules ----
         for r in rules:
-            for t in T:
-                self._encode(r, t)
+            self._encode(r)
+        self.B = pulp.lpSum(self.amt["HR"])
+        if mode == "lower":  # tie-break: no pointless inflows or transactions (worth far less than $1 of B)
+            P += self.B - 1e-6 * self.S("IN", I) - 1e-4 * pulp.lpSum(self.cnt[c][i] for c in CHANNELS for i in I)
+        else:
+            P += self.B
 
-        self.B = pulp.lpSum(self.amt["HR"][t] for t in T)
-        P += self.B
+    # ---- sums over periods ----
+    def S(self, grp, ps, hist_days=0):
+        tot = pulp.lpSum(self.amt[c][i] for i in ps for c in GROUPS[grp])
+        if hist_days:
+            tot += hist_days * sum(daily_history(self.hist, c) for c in GROUPS[grp])
+        return tot
 
-    # sum of a channel group in month t; months before the horizon come from history
-    def S(self, grp, t):
-        if t < 0:
-            return sum(self.hist[c][len(self.hist[c]) + t] for c in GROUPS[grp])
-        return pulp.lpSum(self.amt[c][t] for c in GROUPS[grp])
+    def N(self, grp, ps):
+        return pulp.lpSum(self.cnt[c][i] for i in ps for c in GROUPS[grp])
 
-    def N(self, grp, t):
-        return pulp.lpSum(self.cnt[c][t] for c in GROUPS[grp])
+    def S_month(self, grp, m):
+        if m < 0:
+            return sum(self.hist[c][len(self.hist[c]) + m] for c in GROUPS[grp])
+        return self.S(grp, [i for i in range(len(self.grid)) if self.month_of[i] == m])
 
     @staticmethod
     def _ub(expr):
-        """Upper bound of an affine expression over the variable box."""
         if not isinstance(expr, pulp.LpAffineExpression):
             return float(expr)
-        tot = expr.constant
-        for v, a in expr.items():
-            tot += a * (v.upBound if a > 0 else (v.lowBound or 0))
-        return tot
+        return expr.constant + sum(a * (v.upBound if a > 0 else (v.lowBound or 0)) for v, a in expr.items())
 
-    def _either(self, name, a_expr, a_rhs, b_expr, b_rhs):
-        """Constrain: a_expr <= a_rhs  OR  b_expr <= b_rhs. z=1 picks a, z=0 picks b."""
-        z = pulp.LpVariable(name, cat="Binary")
-        Ma = max(0.0, self._ub(a_expr) - a_rhs)
-        Mb = max(0.0, self._ub(b_expr) - b_rhs)
-        self.prob += a_expr <= a_rhs + Ma * (1 - z), name + "_a"
-        self.prob += b_expr <= b_rhs + Mb * z, name + "_b"
-        self.z[name] = z
+    def _either(self, a_expr, a_rhs, b_expr, b_rhs):
+        """a_expr <= a_rhs  OR  b_expr <= b_rhs."""
+        Ma, Mb = max(0.0, self._ub(a_expr) - a_rhs), max(0.0, self._ub(b_expr) - b_rhs)
+        if Ma == 0 or Mb == 0:  # one side always holds: the rule can never fire here
+            return
+        self.k += 1
+        z = pulp.LpVariable(f"z{self.k}", cat="Binary")
+        self.prob += a_expr <= a_rhs + Ma * (1 - z)
+        self.prob += b_expr <= b_rhs + Mb * z
 
-    def _encode(self, r, t):
-        n, P = f"z_{r['id']}_{t}", self.prob
-        ty = r["type"]
+    def _windows(self, r):
+        """(periods, history days) for each evaluation of the rule."""
+        n = len(self.grid)
+        if r["window"] == "month":
+            return [([i for i in range(n) if self.month_of[i] == m], 0) for m in range(12)]
+        W = r["window"]
+        if self.mode == "lower":  # every real window ending on every day
+            seen, out = set(), []
+            for d in range(DAYS):
+                ps = tuple(i for i, (a, _) in enumerate(self.grid) if d - W + 1 <= a <= d)
+                key = (ps, max(0, W - 1 - d))
+                if ps and key not in seen:
+                    seen.add(key)
+                    out.append((list(ps), key[1]))
+            return out
+        out = []  # upper: unions of consecutive periods, each inside a real window
+        for i in range(n):
+            span, j = 0, i
+            while j < n and span + self.grid[j][1] <= W:
+                span += self.grid[j][1]
+                j += 1
+            if j > i and (r["type"] in MONOTONE or span == W):
+                out.append((list(range(i, j)), 0))
+        return out
+
+    def _encode(self, r):
+        ty, P, mg = r["type"], self.prob, self.mg
         if ty == "single_txn":
-            P += self.S(r["grp"], t) <= (r["X"] - 0.01) * self.N(r["grp"], t), n
-        elif ty == "amount_count":
-            self._either(n, self.S(r["grp"], t), r["X"] - MARGIN, self.N(r["grp"], t), r["k"] - 1)
-        elif ty == "amount_share":
-            num, den = self.S(r["num"], t), self.S(r["den"], t)
-            self._either(n, num, r["X"] - MARGIN, num - r["p"] * den, -MARGIN)
-        elif ty == "amount_growth":
-            L = r["lookback"]
-            base = pulp.lpSum(self.S(r["grp"], t - j) for j in range(1, L + 1)) * (1.0 / L)
-            cur = self.S(r["grp"], t)
-            self._either(n, cur, r["X"] - MARGIN, cur - (1 + r["g"]) * base, -MARGIN)
-        elif ty == "flow_through":
-            x_expr = self.S(r[r["x_on"]], t)
-            self._either(n, x_expr, r["X"] - MARGIN, self.S(r["dst"], t) - r["p"] * self.S(r["src"], t), -MARGIN)
-        else:
-            raise ValueError(ty)
+            for i in range(len(self.grid)):
+                P += self.S(r["grp"], [i]) <= (r["X"] - mg / 100) * self.N(r["grp"], [i])
+            return
+        if ty == "amount_growth":
+            assert r["window"] == "month", "amount_growth is monthly only"
+            L, g = r["lookback"], 1 + r["g"]
+            for m in range(12):
+                cur = self.S_month(r["grp"], m)
+                prior = pulp.lpSum(self.S_month(r["grp"], m - j) for j in range(1, L + 1))
+                self._either(cur, r["X"] - mg, L * cur - g * prior, -mg)
+            return
+        for ps, h in self._windows(r):
+            if ty == "amount_count":
+                x_rhs = r["X"] - mg if r["X"] > 0 else 0
+                self._either(self.S(r["grp"], ps, h), x_rhs, self.N(r["grp"], ps), r["k"] - 1)
+            elif ty == "amount_share":
+                num, den = self.S(r["num"], ps, h), self.S(r["den"], ps, h)
+                self._either(num, r["X"] - mg, num - r["p"] * den, -mg)
+            elif ty == "flow_through":
+                self._either(self.S(r[r["x_on"]], ps, h), r["X"] - mg,
+                             self.S(r["dst"], ps, h) - r["p"] * self.S(r["src"], ps, h), -mg)
+            else:
+                raise ValueError(ty)
 
-    # ---- solving ----
-    def _run(self, solver="highs"):
-        # Default tolerances on purpose: with tight (1e-9) tolerances plus presolve, HiGHS was seen
-        # to report "Optimal" at a sub-optimal value on these big-M models.
-        if solver == "cbc":
-            s = pulp.PULP_CBC_CMD(msg=False, timeLimit=TIME_LIMIT, gapRel=GAP)
-        else:
-            s = pulp.HiGHS(msg=False, timeLimit=TIME_LIMIT, gapRel=GAP)
-        status = self.prob.solve(s)
-        return pulp.LpStatus[status]
-
-    def solve(self, min_cover=True, solver="highs"):
-        st = self._run(solver)
-        if st != "Optimal":
-            return dict(status=st)
-        # pulp reports "Optimal" on a time-out too; sol_status tells them apart
+    def solve(self, time_limit, threads=None):
+        # Lower mode only needs a plan that truly satisfies the constraints, so it can afford tight
+        # integrality (big-M constants reach 1e8 in the rules-only runs) and more heuristic effort.
+        # Upper mode keeps default tolerances: tight ones made HiGHS claim optimality too early.
+        opts = (dict(mip_heuristic_effort=0.3, mip_feasibility_tolerance=1e-9)
+                if self.mode == "lower" else {})
+        if threads:
+            opts["threads"] = threads
+        st = self.prob.solve(pulp.HiGHS(msg=False, timeLimit=time_limit, gapRel=GAP, **opts))
+        if pulp.LpStatus[st] != "Optimal":
+            return None
+        best = pulp.value(self.B)
         proven = self.prob.sol_status == pulp.LpSolutionOptimal
-        B = pulp.value(self.B)
-        if min_cover:
-            self.prob += self.B >= B - 0.5, "hold_B"
-            self.prob.sense = pulp.LpMinimize
-            # least cover; a tiny count penalty keeps the witness free of pointless transactions
-            self.prob.setObjective(pulp.lpSum(self.S("IN", t) for t in range(self.T))
-                                   + 0.01 * pulp.lpSum(self.cnt[c][t] for c in CHANNELS for t in range(self.T)))
-            st = self._run(solver)
-            if st != "Optimal":
-                return dict(status="cover pass: " + st)
-        # pass 3: fix integers, re-solve LP
-        for v in self.prob.variables():
-            if v.cat == pulp.LpInteger:
-                val = round(v.value())
-                v.lowBound = v.upBound = val
-        st = self._run(solver)
-        if st != "Optimal":
-            return dict(status="fixed pass: " + st)
-        months = []
-        for t in range(self.T):
-            row = {c: round(self.amt[c][t].value(), 2) for c in CHANNELS}
-            row.update({f"n{c}": int(round(self.cnt[c][t].value())) for c in CHANNELS})
-            months.append(row)
-        return dict(status="Optimal", proven=proven, B=sum(m["HR"] for m in months), months=months)
+        info = self.prob.solverModel.getInfo()
+        dual = abs(info.mip_dual_bound) if abs(info.mip_dual_bound) < 1e300 else None
+        bound = max(best, dual) if dual is not None else (best if proven else float("inf"))
+        if self.mode == "lower":
+            # Big-M constants can reach 1e8, where HiGHS's integrality tolerance leaves a binary a
+            # hair off 0 or 1: enough slack to cross a threshold. Round every integer, fix it, and
+            # re-solve the remaining LP so the plan satisfies the constraints as written.
+            for v in self.prob.variables():
+                if v.cat == pulp.LpInteger:
+                    v.lowBound = v.upBound = round(v.value())
+            st = self.prob.solve(pulp.HiGHS(msg=False, timeLimit=time_limit, **({"threads": threads} if threads else {})))
+            if pulp.LpStatus[st] != "Optimal":
+                return None
+            best = pulp.value(self.B)
+        rows = [dict({c: max(0.0, self.amt[c][i].value()) for c in CHANNELS},
+                     **{f"n{c}": int(round(self.cnt[c][i].value())) for c in CHANNELS})
+                for i in range(len(self.grid))]
+        return dict(best=best, bound=bound, proven=proven, rows=rows)
 
 
-def max_undetected(rules, envelope, history, **kw):
-    return Model(rules, envelope, history).solve(**kw)
+def to_days(grid, rows):
+    """Slot rows -> 365 day rows (zeros on days without a slot), amounts rounded to cents."""
+    days = [dict({c: 0.0 for c in CHANNELS}, **{f"n{c}": 0 for c in CHANNELS}) for _ in range(DAYS)]
+    for (a, n), row in zip(grid, rows):
+        assert n == 1
+        days[a] = {k: (round(v, 2) if not k.startswith("n") else v) for k, v in row.items()}
+        for c in CHANNELS:  # drop solver dust: an amount needs a transaction to carry it
+            if days[a]["n" + c] == 0:
+                days[a][c] = 0.0
+    return days
 
 
-def rules_only(rules, history):
-    """No envelope: is B finite from the rules alone? Solve at two cover caps and compare."""
+def monthly(days):
+    out = []
+    for m in range(12):
+        row = {}
+        for d in range(MONTH_START[m], MONTH_START[m] + MONTH_DAYS[m]):
+            for c in CHANNELS:
+                row[c] = row.get(c, 0) + days[d][c]
+                row["n" + c] = row.get("n" + c, 0) + days[d]["n" + c]
+        row["CASH"] = row["CASHB"] + row["CASHL"]
+        row["nCASH"] = row["nCASHB"] + row["nCASHL"]
+        out.append(row)
+    return out
+
+
+def bounds(rules, envelope, history, time_limit=60, block=True, patterns=SLOT_PATTERNS, check=None, threads=None):
+    """Bracket B. Returns lower (best verified plan), upper (proven), and the plan.
+
+    check(days) -> bool replays a candidate plan through the engine; a plan that fails is not
+    used as the lower bound."""
+    res = dict(upper=float("inf"), upper_src=None, lower=None, days=None, lower_src=None, rejected=0)
+    up = GridMILP(rules, envelope, history, month_grid(), "upper").solve(time_limit, threads)
+    if up:
+        res.update(upper=up["bound"], upper_src="month grid")
+    for n in patterns:
+        g = slot_grid(n)
+        lo = GridMILP(rules, envelope, history, g, "lower").solve(time_limit, threads)
+        if not lo:
+            continue
+        days = to_days(g, lo["rows"])
+        B = sum(d["HR"] for d in days)
+        if res["lower"] is None or B > res["lower"]:
+            if check is None or check(days):
+                res.update(lower=B, days=days, lower_src=f"{n} slot days")
+            else:
+                res["rejected"] += 1  # the engine found an alert: never used as a bound
+        if res["lower"] is not None and res["upper"] - res["lower"] <= EXACT_TOL:
+            break
+    if block and (res["lower"] is None or res["upper"] - res["lower"] > EXACT_TOL):
+        bl = GridMILP(rules, envelope, history, block_grid(), "upper").solve(time_limit, threads)
+        if bl and bl["bound"] < res["upper"]:
+            res.update(upper=bl["bound"], upper_src="block grid")
+    lo = res["lower"]
+    res["exact"] = lo is not None and res["upper"] - lo <= EXACT_TOL
+    if res["days"]:
+        res["months"] = monthly(res["days"])
+    return res
+
+
+def rules_only(rules, history, **kw):
+    """No envelope: bracket B at two inflow caps. Finite if the upper bounds agree."""
     out = []
     for cap in (RULES_ONLY_CAP, 2 * RULES_ONLY_CAP):
         env = dict(in_cap=cap, cash_cap=cap, count_cap=None, ctr_avoid=True, opening_balance=0)
-        out.append(Model(rules, env, history).solve(min_cover=False))
-    b1, b2 = out[0].get("B"), out[1].get("B")
-    bounded = b1 is not None and b2 is not None and abs(b2 - b1) <= GAP * max(b1, b2) + 5
-    proven = all(o.get("proven") for o in out)
-    return dict(bounded=bounded, B=b1 if bounded else None, B_at_caps=(b1, b2), proven=proven, witness=out[0])
+        out.append(bounds(rules, env, history, **kw))
+    u1, u2 = out[0]["upper"], out[1]["upper"]
+    bounded = abs(u1 - u2) <= 1e-4 * max(u1, u2) + EXACT_TOL
+    return dict(out[0], bounded=bounded, upper_2x=u2)
