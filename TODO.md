@@ -9,8 +9,10 @@
         Quantified: the customer trains the baseline with a steady ramp (see `report.md`).
   - [ ] rolling baselines longer than 3 months (directions on a sphere, or a non-linear solver);
   - [ ] daily or weekly standard-deviation rules, and a floor on the sd (some systems use one).
-- [ ] Inflow questions are bounded only by the envelope in this library: add inbound rules (e.g. inbound
-      wires from high-risk jurisdictions) and report which questions no rule bounds.
+- [x] Inbound rules (R19-R23): wires from high-risk jurisdictions (single, monthly, 7-day, share of
+      inflow) and growth in total inflow. Inflow questions are now also asked with no envelope.
+- [ ] Rules-only results use a $10M monthly stand-in cap; where compounding inflow passes it, report the
+      exact finite bound (a larger cap, or the growth recursion solved directly) instead of a floor.
 - [ ] Distinct counts (counterparties, countries) and largest-transaction aggregates.
 
 ## Lookbacks and run dates
@@ -25,7 +27,7 @@
 ## Questions the optimiser can answer
 - [x] Make the objective configurable:
   - [x] maximum outflow (all, or to high-risk destinations);
-  - [x] maximum inflow (all, or cash); inbound wires from high-risk jurisdictions need a new channel;
+  - [x] maximum inflow (all, cash, or wires from high-risk jurisdictions);
   - [x] maximum flow-through (the smaller of total in and total out);
   - [ ] maximum pass-through within N days (money held at most N days).
 

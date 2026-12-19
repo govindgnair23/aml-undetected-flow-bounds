@@ -93,7 +93,7 @@ class GridMILP:
         def ub(c, i):
             if c in ("HR", "FW", "DOM"):  # at most everything received so far
                 return in_cap * (self.month_of[i] + 1) + opening
-            if c == "ELEC":
+            if c in ("ELEC", "HRIN"):
                 return in_cap
             return min(ctr_day * grid[i][1] if ctr else cash_cap, cash_cap, in_cap)
 

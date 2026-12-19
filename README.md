@@ -3,14 +3,14 @@
 Worst-case undetected flow under an AML rule library, as a prototype for the question: *over
 12 months, how much can one customer in a segment send to high-risk jurisdictions without any
 rule alerting?* The same machinery answers the other directions (total sent out, received,
-deposited in cash, passed through) and compares run schedules for the rolling rules.
+deposited in cash, received from high-risk jurisdictions, passed through) and compares run schedules for the rolling rules.
 
 See [`report.md`](report.md) for the results, and [`RULES.md`](RULES.md) for the rule sign-off
 table. Each headline witness plan, as dated transactions, is in [`witness/`](witness).
 
 | File | Role |
 |---|---|
-| `library.py` | Rule library (18 rules, as data, with their source wording), segment thresholds, envelopes, history, calendar, run schedules, questions |
+| `library.py` | Rule library (23 rules, outbound and inbound, as data, with their source wording), segment thresholds, envelopes, history, calendar, run schedules, questions |
 | `model.py` | MILP models that bracket B: a relaxation for the upper bound, a restriction for the witness |
 | `engine.py` | Independent rule engine that replays a witness transaction by transaction |
 | `run.py` | Runs all segments, questions, schedules and sensitivity analyses, and writes `report.md` and `witness/` |
@@ -29,7 +29,7 @@ python3 signoff.py
 python3 run.py
 ```
 
-A full run takes about 1.5 hours on 4 cores (95 minutes last time). `python3 run.py --skip-sensitivity` skips the
+A full run takes about 2 hours on 4 cores. `python3 run.py --skip-sensitivity` skips the
 per-rule sensitivity analyses, and `AML_TIME_SCALE=0.1` shortens every solve for a smoke test.
 
 ## Rules, windows and the envelope
@@ -50,6 +50,12 @@ in the next year still see the last days of this year, so year-end activity is n
 | `amount_zscore` | total > X and total > mean + z × sample sd of a 3-month baseline: the previous 3 months (rolling) or the 3 months before the year (fixed) (monthly only) |
 | `flow_through` | total > X and outflow ≥ p × inflow |
 
+Channels: wires out to high-risk jurisdictions (`HR`), other foreign wires out (`FW`),
+domestic payments out (`DOM`), cash deposits (`CASHB`, `CASHL`), other incoming credits
+(`ELEC`) and wires in from high-risk jurisdictions (`HRIN`). Inbound rules R19-R23 watch
+`HRIN` and total inflow; R21 (growth in total inflow) is the only rule that limits how much
+can come in overall.
+
 Cash deposits between $8,000 and $10,000 form their own group (`CASHB`), which the
 structuring rule counts. The engine classifies each deposit by its amount.
 
@@ -68,6 +74,7 @@ The objective is a parameter (`objective=` in `model.bounds`, listed in `library
 | `OUT` | total sent out |
 | `IN` | total received |
 | `CASH` | total cash deposited |
+| `HRIN` | wires received from high-risk jurisdictions |
 | `THRU` | the smaller of total in and total out (equal to `OUT` when the account starts empty) |
 
 ## How B is computed

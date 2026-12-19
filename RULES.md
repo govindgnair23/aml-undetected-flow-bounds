@@ -26,6 +26,11 @@ Thresholds shown are the Retail segment's; the other segments use the same wordi
 | R16 | Wires to high-risk jurisdictions over 30 days total more than $15,000 across 3 or more wires. | `sum(HR) > 15,000 AND count(HR) >= 3, over the 30 days ending on each run day` | 30 days | daily | none | Counts transactions, not counterparties; 'more than' is strict, 'or more' is not. | [ ] |
 | R17 | Outgoing payments in one day total more than $5,000 across 2 or more payments. | `sum(OUT) > 5,000 AND count(OUT) >= 2, over the 1 day` | 1 day | daily | none | Counts transactions, not counterparties; 'more than' is strict, 'or more' is not. | [ ] |
 | R18 | Wires to high-risk jurisdictions in a calendar month total more than $5,000 and exceed the average of the previous 3 months by more than 3 standard deviations of those months. | `sum(HR) > 5,000 AND sum(HR) > mean + 3 x sample sd of the previous 3 calendar months` | calendar month | end of each month | none | Sample standard deviation (divide by n-1); 'previous 3 months' is recomputed every month (rolling), not a profile fixed in advance; sd 0 means any amount above X and the mean alerts. | [ ] |
+| R19 | Any incoming wire from a high-risk jurisdiction above $10,000. | `some transaction t in HRIN with amount(t) > 10,000` | each transaction | daily | none | Compares each transaction, not the day's total. | [ ] |
+| R20 | Wires from high-risk jurisdictions in a calendar month total more than $10,000 across 2 or more wires. | `sum(HRIN) > 10,000 AND count(HRIN) >= 2, over the calendar month` | calendar month | end of each month | none | Counts transactions, not counterparties; 'more than' is strict, 'or more' is not. | [ ] |
+| R21 | Funds received in a calendar month total more than $15,000 and exceed the average of the previous 3 months by more than 150%. | `sum(IN) > 15,000 AND sum(IN) > 2.50 x mean of the previous 3 calendar months` | calendar month | end of each month | none | Previous months come from the customer's history before the year starts. | [ ] |
+| R22 | Wires from high-risk jurisdictions over 7 days total more than $5,000 across 2 or more wires. | `sum(HRIN) > 5,000 AND count(HRIN) >= 2, over the 7 days ending on each run day` | 7 days | daily | none | Counts transactions, not counterparties; 'more than' is strict, 'or more' is not. | [ ] |
+| R23 | Wires from high-risk jurisdictions in a calendar month total more than $5,000 and exceed 25% of all funds received that month. | `sum(HRIN) > 5,000 AND sum(HRIN) > 25% x sum(IN), over the calendar month` | calendar month | end of each month | none | A month with no outgoing payments has share 0, so it cannot alert. | [ ] |
 
 Throughout: amounts are compared in dollars and cents; a customer is a single account (linked accounts are out of scope); cash deposited in one day stays below the $10,000 currency transaction report limit when the segment's envelope says so; windows reaching back before 1 January use the customer's history.
 
@@ -41,18 +46,21 @@ A rolling rule looks only at the days its runs cover. When the lookback is short
 | daily | R15 | daily | 7 days | none |
 | daily | R16 | daily | 30 days | none |
 | daily | R17 | daily | 1 day | none |
+| daily | R22 | daily | 7 days | none |
 | weekly | R12 | weekly, Sun | 7 days | none |
 | weekly | R13 | weekly, Sun | 7 days | none |
 | weekly | R14 | weekly, Sun | 7 days | none |
 | weekly | R15 | weekly, Sun | 7 days | none |
 | weekly | R16 | weekly, Sun | 30 days | none |
 | weekly | R17 | daily | 1 day | none |
+| weekly | R22 | daily | 7 days | none |
 | month-end | R12 | monthly, last day | 7 days | 281 days: 1-24 Jan, 1-21 Feb, 1-24 Mar, ... (12 gaps) |
 | month-end | R13 | monthly, last day | 7 days | 281 days: 1-24 Jan, 1-21 Feb, 1-24 Mar, ... (12 gaps) |
 | month-end | R14 | monthly, last day | 7 days | 281 days: 1-24 Jan, 1-21 Feb, 1-24 Mar, ... (12 gaps) |
 | month-end | R15 | monthly, last day | 7 days | 281 days: 1-24 Jan, 1-21 Feb, 1-24 Mar, ... (12 gaps) |
 | month-end | R16 | monthly, last day | 30 days | 7 days: 1 Jan, 1 Mar, 1 May, ... (7 gaps) |
 | month-end | R17 | daily | 1 day | none |
+| month-end | R22 | daily | 7 days | none |
 
 ## Thresholds by segment
 
@@ -76,4 +84,9 @@ A rolling rule looks only at the days its runs cover. When the lookback is short
 | R16 | `sum(HR) > 15,000 AND count(HR) >= 3, over the 30 days ending on each run day` | `sum(HR) > 100,000 AND count(HR) >= 5, over the 30 days ending on each run day` | `sum(HR) > 250,000 AND count(HR) >= 5, over the 30 days ending on each run day` |
 | R17 | `sum(OUT) > 5,000 AND count(OUT) >= 2, over the 1 day` | `sum(OUT) > 40,000 AND count(OUT) >= 4, over the 1 day` | `sum(OUT) > 150,000 AND count(OUT) >= 3, over the 1 day` |
 | R18 | `sum(HR) > 5,000 AND sum(HR) > mean + 3 x sample sd of the previous 3 calendar months` | `sum(HR) > 25,000 AND sum(HR) > mean + 3 x sample sd of the previous 3 calendar months` | `sum(HR) > 50,000 AND sum(HR) > mean + 3 x sample sd of the previous 3 calendar months` |
+| R19 | `some transaction t in HRIN with amount(t) > 10,000` | `some transaction t in HRIN with amount(t) > 50,000` | `some transaction t in HRIN with amount(t) > 100,000` |
+| R20 | `sum(HRIN) > 10,000 AND count(HRIN) >= 2, over the calendar month` | `sum(HRIN) > 50,000 AND count(HRIN) >= 4, over the calendar month` | `sum(HRIN) > 200,000 AND count(HRIN) >= 4, over the calendar month` |
+| R21 | `sum(IN) > 15,000 AND sum(IN) > 2.50 x mean of the previous 3 calendar months` | `sum(IN) > 150,000 AND sum(IN) > 2.50 x mean of the previous 3 calendar months` | `sum(IN) > 750,000 AND sum(IN) > 2.50 x mean of the previous 3 calendar months` |
+| R22 | `sum(HRIN) > 5,000 AND count(HRIN) >= 2, over the 7 days ending on each run day` | `sum(HRIN) > 25,000 AND count(HRIN) >= 2, over the 7 days ending on each run day` | `sum(HRIN) > 100,000 AND count(HRIN) >= 2, over the 7 days ending on each run day` |
+| R23 | `sum(HRIN) > 5,000 AND sum(HRIN) > 25% x sum(IN), over the calendar month` | `sum(HRIN) > 25,000 AND sum(HRIN) > 30% x sum(IN), over the calendar month` | `sum(HRIN) > 100,000 AND sum(HRIN) > 30% x sum(IN), over the calendar month` |
 

@@ -14,14 +14,14 @@ from library import (BAND_LOW, CTR_LIMIT, DAYS, GROUPS, MONTH_DAYS, MONTH_OF_DAY
                      run_days)
 
 # engine-side channel -> the base groups it feeds (cash is classified by amount below)
-BASE = {"HR": "HR", "FW": "FW", "DOM": "DOM", "ELEC": "ELEC"}
+BASE = {"HR": "HR", "FW": "FW", "DOM": "DOM", "ELEC": "ELEC", "HRIN": "HRIN"}
 NAME = {"CASHB": "band deposits"}  # how groups read in escape labels
 
 
 @dataclass
 class Txn:
     day: int            # 0 = 1 January
-    channel: str        # HR, FW, DOM, CASH, ELEC
+    channel: str        # HR, FW, DOM, CASH, ELEC, HRIN
     amount_cents: int
 
     @property
@@ -39,7 +39,7 @@ def witness_transactions(days):
     """Turn per-day channel totals and counts into individual transactions."""
     txns = []
     for d, row in enumerate(days):
-        for c in ("HR", "FW", "DOM", "CASHB", "CASHL", "ELEC"):
+        for c in ("HR", "FW", "DOM", "CASHB", "CASHL", "ELEC", "HRIN"):
             n, cents = row[f"n{c}"], int(round(row[c] * 100))
             if n == 0 or cents == 0:
                 continue

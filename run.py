@@ -12,7 +12,7 @@ For each segment:
   9. standard-deviation rule: rolling against fixed baseline, and other values of z
 Every figure is a range [lower, upper]; one number means the two bounds meet.
 
-  python3 run.py                     everything (about 1.5 hours on 4 cores)
+  python3 run.py                     everything (about 2 hours on 4 cores)
   python3 run.py --skip-sensitivity  headline, questions and schedules only
 """
 import copy
@@ -32,7 +32,8 @@ MAIN_TIME = 120 * SCALE   # seconds per solve for the headline results
 SENS_TIME = 45 * SCALE    # seconds per solve for sensitivity runs
 SENS_PATTERNS = (36, 48)
 Q_TIME = 90 * SCALE  # seconds per solve for the other questions and schedules
-QUESTIONS = ("HR", "OUT", "IN", "CASH")  # flow-through equals OUT here (see the report)
+QUESTIONS = ("HR", "OUT", "IN", "CASH", "HRIN")  # flow-through equals OUT here (see the report)
+INFLOW_RO = ("IN", "HRIN")  # inflow questions also asked with no envelope
 # (baseline, z) for the standard-deviation study; z None keeps the segment's own value
 ZSCORE_CASES = (("none", None), ("fixed", None), ("rolling", 2), ("rolling", 4))
 
@@ -113,6 +114,10 @@ def job(args):
                 r["z"] = z
         res = bounds(rules, env, h, check=checker(rules, seg), time_limit=Q_TIME, threads=1, block=True)
         return (kind, seg, payload, (res["lower"], res["upper"]))
+    elif kind == "question_ro":  # an inflow question with no envelope
+        res = rules_only(rules, h, check=checker(rules, seg), time_limit=Q_TIME, threads=1,
+                         objective=payload, patterns=patterns_for(payload), block=False)
+        return (kind, seg, payload, (res["lower"], res["upper"], res["bounded"]))
     elif kind == "rules_only":
         res = rules_only(rules, h, check=checker(rules, seg), **kw)
         return (kind, seg, None, (res["lower"], res["upper"] if res["bounded"] else float("inf")))
@@ -149,6 +154,9 @@ def main():
             for sched in SCHEDULES:
                 if (obj, sched) != ("HR", "daily"):
                     jobs.append(("question", seg, (obj, sched)))
+    for seg in segs:  # 7b. inflow questions with no envelope
+        for obj in INFLOW_RO:
+            jobs.append(("question_ro", seg, obj))
     for seg in segs:  # 9. standard-deviation rule
         for payload in ZSCORE_CASES:
             jobs.append(("zscore", seg, payload))
@@ -212,10 +220,15 @@ def write_report(segs, main_res, monthly_only, by, raw, secs, sensitivity=True):
     w("# Undetected flow to high-risk jurisdictions: prototype results\n")
     w("Question: over 12 months, how much can one customer in a segment send to high-risk "
       "jurisdictions without any rule in the library alerting?\n")
-    w("The library has 18 rules: 12 evaluated per calendar month (one of them a standard-deviation rule) "
-      "and 6 daily or rolling-window rules "
-      "(structuring, cash velocity, high-risk wire velocity, rapid movement and high-risk activity over "
-      "rolling 7 and 30 days, and a daily outbound spike). Thresholds, envelopes and histories are "
+    lib = library(segs[0])
+    n_month = sum(r["window"] == "month" for r in lib)
+    n_in = sum(r["id"] >= "R19" for r in lib)
+    w(f"The library has {len(lib)} rules: {n_month} evaluated per calendar month or per transaction (one "
+      f"of them a standard-deviation rule) and {len(lib) - n_month} daily or rolling-window rules "
+      "(structuring, cash velocity, high-risk wire velocity in and out, rapid movement and high-risk "
+      f"activity over rolling 7 and 30 days, and a daily outbound spike). {n_in} of them watch inflows "
+      "(R19-R23: wires from high-risk jurisdictions, their share of inflow, and growth in total "
+      "inflow). Thresholds, envelopes and histories are "
       "illustrative (see `library.py`); `RULES.md` sets each rule's wording beside the model's reading "
       "of it for sign-off.\n")
     w("Each figure is bracketed: the **upper bound** is proven by a relaxed model, the **lower bound** is "
@@ -224,7 +237,7 @@ def write_report(segs, main_res, monthly_only, by, raw, secs, sensitivity=True):
       f"${EXACT_TOL}, the safety margins kept below each threshold).\n")
 
     w("## Summary\n")
-    w("| Segment | B: all 18 rules | B: 12 monthly rules only | B: rules only, no envelope | Witness alerts | Monthly inflow assumed |")
+    w("| Segment | B: all rules | B: monthly rules only | B: rules only, no envelope | Witness alerts | Monthly inflow assumed |")
     w("|---|---|---|---|---|---|")
     for seg in segs:
         m, res = main_res[seg], main_res[seg]["res"]
@@ -247,13 +260,13 @@ def write_report(segs, main_res, monthly_only, by, raw, secs, sensitivity=True):
           f"Full transaction list: `witness/{seg.lower().replace(' ', '_')}.csv`.\n")
 
         w("### Witness (month by month)\n")
-        w("| Month | To HR | HR wires | Other foreign | Domestic out | Cash in | Band deposits | Electronic in | HR share of out |")
-        w("|---|---|---|---|---|---|---|---|---|")
+        w("| Month | To HR | HR wires | Other foreign | Domestic out | Cash in | Band deposits | Electronic in | From HR | HR share of out |")
+        w("|---|---|---|---|---|---|---|---|---|---|")
         for t, x in enumerate(res["months"]):
             out = x["HR"] + x["FW"] + x["DOM"]
             share = f"{x['HR'] / out:.0%}" if out else "-"
             w(f"| {t + 1} | {money(x['HR'])} | {x['nHR']} | {money(x['FW'])} | {money(x['DOM'])} | "
-              f"{money(x['CASH'])} | {x['nCASHB']} | {money(x['ELEC'])} | {share} |")
+              f"{money(x['CASH'])} | {x['nCASHB']} | {money(x['ELEC'])} | {money(x['HRIN'])} | {share} |")
         w("")
 
         w("### Rule by rule\n")
@@ -381,13 +394,27 @@ def write_questions(w, segs, by):
     w("The same library and envelope, asked a different question: the most a customer can move "
       "in 12 months, by direction, with no alert. Rolling rules run daily.\n")
     w("| Segment | Sent to high-risk | Sent out in total | Received | Deposited in cash | "
-      "Inflow envelope (12 months) | Cash envelope (12 months) |")
-    w("|---|---|---|---|---|---|---|")
+      "Received from high-risk | Inflow envelope (12 months) | Cash envelope (12 months) |")
+    w("|---|---|---|---|---|---|---|---|")
     for seg in segs:
         q, e = by[("question", seg)], SEGMENTS[seg]["envelope"]
         w(f"| {seg} | " + " | ".join(rng(*q[(o, "daily")]) for o in QUESTIONS) +
           f" | {money(12 * e['in_cap'])} | {money(12 * e['cash_cap'])} |")
     w("")
+    w("Inflow with no envelope (rules only, monthly inflow capped at $10M as a stand-in for no limit):\n")
+    w("| Segment | " + " | ".join(OBJECTIVES[o].capitalize() for o in INFLOW_RO) + " |")
+    w("|---|" + "---|" * len(INFLOW_RO))
+    for seg in segs:
+        cells = []
+        for o in INFLOW_RO:
+            lo, up, bounded = by[("question_ro", seg)][o]
+            cells.append(rng(lo, up) if bounded else f"at least {money(lo)}, rising with the cap")
+        w(f"| {seg} | " + " | ".join(cells) + " |")
+    w("")
+    w("R21 (growth in total inflow) is the only rule that limits how much can come in overall: each "
+      "month may exceed the average of the previous three by up to its growth threshold, so inflow "
+      "can compound. Over 12 months that is finite, but where it passes the stand-in cap the figure "
+      "is only a floor.\n")
     w("- **Flow-through** (the smaller of total in and total out) equals *sent out in total*: the "
       "account starts empty and never goes negative, so every dollar sent out came in first.")
     w("- Where *received* or *deposited in cash* equals the envelope, no rule limits it: the "

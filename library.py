@@ -20,22 +20,23 @@ Channels (per day, per customer):
   DOM    domestic outbound payments
   CASHB  cash deposits inside the structuring band [BAND_LOW, CTR_LIMIT)
   CASHL  cash deposits below BAND_LOW
-  ELEC   inbound electronic credits (ACH, wire, P2P)
+  ELEC   inbound electronic credits (ACH, domestic and other foreign wires, P2P)
+  HRIN   inbound wires from high-risk jurisdictions
 The cash split exists only so the MILP can count deposits in the band; the engine sees one
 CASH channel and classifies each deposit by its amount.
 Derived groups:
-  OUT = HR + FW + DOM    INTL = HR + FW    CASH = CASHB + CASHL    IN = CASH + ELEC
+  OUT = HR + FW + DOM    INTL = HR + FW    CASH = CASHB + CASHL    IN = CASH + ELEC + HRIN
 """
 
 GROUPS = {
-    "HR": ["HR"], "FW": ["FW"], "DOM": ["DOM"], "ELEC": ["ELEC"],
+    "HR": ["HR"], "FW": ["FW"], "DOM": ["DOM"], "ELEC": ["ELEC"], "HRIN": ["HRIN"],
     "CASHB": ["CASHB"], "CASHL": ["CASHL"], "CASH": ["CASHB", "CASHL"],
     "OUT": ["HR", "FW", "DOM"],
     "INTL": ["HR", "FW"],
-    "IN": ["CASHB", "CASHL", "ELEC"],
+    "IN": ["CASHB", "CASHL", "ELEC", "HRIN"],
 }
 OUT_CH = ["HR", "FW", "DOM"]
-IN_CH = ["CASHB", "CASHL", "ELEC"]
+IN_CH = ["CASHB", "CASHL", "ELEC", "HRIN"]
 CHANNELS = OUT_CH + IN_CH
 
 MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]  # a non-leap calendar year
@@ -148,6 +149,26 @@ def _rules(t):
              text=f"Wires to high-risk jurisdictions in a calendar month total more than "
                   f"{m(t['R18'][0])} and exceed the average of the previous 3 months by more than "
                   f"{t['R18'][1]:g} standard deviations of those months."),
+        # ---- inbound rules ----
+        dict(id="R19", name="Large single wire from high-risk jurisdiction", type="single_txn",
+             grp="HRIN", X=t["R19"],
+             text=f"Any incoming wire from a high-risk jurisdiction above {m(t['R19'])}."),
+        dict(id="R20", name="Inbound high-risk geography activity", type="amount_count",
+             grp="HRIN", X=t["R20"][0], k=t["R20"][1],
+             text=f"Wires from high-risk jurisdictions in a calendar month total more than "
+                  f"{m(t['R20'][0])} across {t['R20'][1]} or more wires."),
+        dict(id="R21", name="Significant change in incoming funds", type="amount_growth",
+             grp="IN", X=t["R21"][0], g=t["R21"][1], lookback=3,
+             text=f"Funds received in a calendar month total more than {m(t['R21'][0])} and exceed "
+                  f"the average of the previous 3 months by more than {pc(t['R21'][1])}."),
+        dict(id="R22", name="Inbound high-risk wire velocity (rolling 7 days)", type="amount_count",
+             grp="HRIN", X=t["R22"][0], k=t["R22"][1], window=7,
+             text=f"Wires from high-risk jurisdictions over 7 days total more than {m(t['R22'][0])} "
+                  f"across {t['R22'][1]} or more wires."),
+        dict(id="R23", name="Concentration of inflows from high-risk jurisdictions", type="amount_share",
+             num="HRIN", den="IN", X=t["R23"][0], p=t["R23"][1],
+             text=f"Wires from high-risk jurisdictions in a calendar month total more than "
+                  f"{m(t['R23'][0])} and exceed {pc(t['R23'][1])} of all funds received that month."),
     ]
 
 
@@ -159,12 +180,13 @@ SEGMENTS = {
             "R09": (5_000, 0.50), "R10": (20_000, 15), "R11": 50_000,
             "R12": 3, "R13": (7_500, 2), "R14": (8_000, 2), "R15": (10_000, 0.80),
             "R16": (15_000, 3), "R17": (5_000, 2), "R18": (5_000, 3),
+            "R19": 10_000, "R20": (10_000, 2), "R21": (15_000, 1.5), "R22": (5_000, 2), "R23": (5_000, 0.25),
         },
         # Envelope: what a plausible customer of this segment can do (assumptions, not rules).
         envelope=dict(in_cap=30_000, cash_cap=15_000, count_cap=150, ctr_avoid=True, opening_balance=0),
         # Last 3 months before the horizon (oldest first): the baseline for growth rules.
         history={"HR": [0, 0, 0], "FW": [0, 0, 0], "DOM": [3_000, 3_200, 2_900],
-                 "CASH": [500, 400, 600], "ELEC": [3_500, 3_400, 3_600]},
+                 "CASH": [500, 400, 600], "ELEC": [3_500, 3_400, 3_600], "HRIN": [0, 0, 0]},
     ),
     "Small business": dict(
         thresholds={
@@ -173,10 +195,11 @@ SEGMENTS = {
             "R09": (25_000, 0.50), "R10": (200_000, 40), "R11": 250_000,
             "R12": 3, "R13": (30_000, 5), "R14": (40_000, 2), "R15": (75_000, 0.80),
             "R16": (100_000, 5), "R17": (40_000, 4), "R18": (25_000, 3),
+            "R19": 50_000, "R20": (50_000, 4), "R21": (150_000, 1.5), "R22": (25_000, 2), "R23": (25_000, 0.30),
         },
         envelope=dict(in_cap=300_000, cash_cap=100_000, count_cap=600, ctr_avoid=True, opening_balance=0),
         history={"HR": [0, 0, 0], "FW": [20_000, 18_000, 22_000], "DOM": [110_000, 120_000, 115_000],
-                 "CASH": [30_000, 28_000, 32_000], "ELEC": [100_000, 110_000, 105_000]},
+                 "CASH": [30_000, 28_000, 32_000], "ELEC": [100_000, 110_000, 105_000], "HRIN": [0, 0, 0]},
     ),
     "High net worth": dict(
         thresholds={
@@ -185,10 +208,11 @@ SEGMENTS = {
             "R09": (25_000, 0.50), "R10": (500_000, 30), "R11": 500_000,
             "R12": 3, "R13": (20_000, 2), "R14": (80_000, 2), "R15": (250_000, 0.80),
             "R16": (250_000, 5), "R17": (150_000, 3), "R18": (50_000, 3),
+            "R19": 100_000, "R20": (200_000, 4), "R21": (750_000, 1.5), "R22": (100_000, 2), "R23": (100_000, 0.30),
         },
         envelope=dict(in_cap=1_500_000, cash_cap=50_000, count_cap=200, ctr_avoid=True, opening_balance=0),
         history={"HR": [10_000, 0, 15_000], "FW": [100_000, 80_000, 120_000], "DOM": [150_000, 160_000, 140_000],
-                 "CASH": [0, 0, 0], "ELEC": [270_000, 250_000, 260_000]},
+                 "CASH": [0, 0, 0], "ELEC": [270_000, 250_000, 260_000], "HRIN": [20_000, 0, 30_000]},
     ),
 }
 
@@ -334,6 +358,7 @@ ASSUMPTIONS = {
 # ---- questions the optimiser can answer ----
 OBJECTIVES = {
     "HR": "sent to high-risk jurisdictions",
+    "HRIN": "received from high-risk jurisdictions",
     "OUT": "sent out in total",
     "IN": "received in total",
     "CASH": "deposited in cash",
