@@ -11,8 +11,9 @@
   - [ ] daily or weekly standard-deviation rules, and a floor on the sd (some systems use one).
 - [x] Inbound rules (R19-R23): wires from high-risk jurisdictions (single, monthly, 7-day, share of
       inflow) and growth in total inflow. Inflow questions are now also asked with no envelope.
-- [ ] Rules-only results use a $10M monthly stand-in cap; where compounding inflow passes it, report the
-      exact finite bound (a larger cap, or the growth recursion solved directly) instead of a floor.
+- [x] Rules-only results no longer use a $10M stand-in cap: the growth rule's own month-by-month limits
+      are the caps, and total inflow is exact. (The stand-in remains only for libraries with no growth
+      rule on total inflow.)
 - [ ] Distinct counts (counterparties, countries) and largest-transaction aggregates.
 
 ## Lookbacks and run dates

@@ -31,6 +31,7 @@ big-M constants computed from variable bounds. The adversary picks splits, so a 
 threshold X over n transactions is evaded iff the period total is at most X*n.
 """
 import math
+from fractions import Fraction
 
 import pulp
 
@@ -90,12 +91,16 @@ class GridMILP:
         min_txn = 0 if mode == "upper" else MIN_TXN  # a minimum size only restricts the adversary
         I = range(len(grid))
 
+        # caps are one figure for every month, or a list of 12
+        in_cap = list(in_cap) if isinstance(in_cap, (list, tuple)) else [in_cap] * 12
+
         def ub(c, i):
+            m = self.month_of[i]
             if c in ("HR", "FW", "DOM"):  # at most everything received so far
-                return in_cap * (self.month_of[i] + 1) + opening
+                return sum(in_cap[:m + 1]) + opening
             if c in ("ELEC", "HRIN"):
-                return in_cap
-            return min(ctr_day * grid[i][1] if ctr else cash_cap, cash_cap, in_cap)
+                return in_cap[m]
+            return min(ctr_day * grid[i][1] if ctr else cash_cap, cash_cap, in_cap[m])
 
         self.amt = {c: [pulp.LpVariable(f"a_{c}_{i}", 0, ub(c, i)) for i in I] for c in CHANNELS}
         self.cnt = {c: [pulp.LpVariable(f"n_{c}_{i}", 0, cnt_cap, cat="Integer") for i in I] for c in CHANNELS}
@@ -104,7 +109,7 @@ class GridMILP:
         # ---- envelope ----
         for m in range(12):
             ps = [i for i in I if self.month_of[i] == m]
-            P += self.S("IN", ps) <= in_cap
+            P += self.S("IN", ps) <= in_cap[m]
             P += self.S("CASH", ps) <= cash_cap
             P += pulp.lpSum(self.cnt[c][i] for c in CHANNELS for i in ps) <= cnt_cap
         bal_prev = opening
@@ -374,12 +379,57 @@ def bounds(rules, envelope, history, time_limit=60, block=True, patterns=SLOT_PA
     return res
 
 
+def inflow_limits(rules, history):
+    """The most each month's inflow can be under the growth rules on total inflow alone, exactly
+    (Fractions), or None if the library has no such rule.
+
+    A growth rule stays quiet iff x[m] <= max(X, (1+g) * mean(x[m-L..m-1])). The right side never
+    falls when an earlier month rises, so taking the maximum every month maximises every month at
+    once. These limits therefore hold for every plan that raises no alert, envelope or not."""
+    growth = [r for r in rules if r["type"] == "amount_growth" and r["grp"] == "IN"]
+    if not growth:
+        return None
+    n = len(history["ELEC"])
+    x = [Fraction(sum(history[c][j] for c in GROUPS["IN"])) for j in range(n)]
+    for _ in range(12):
+        x.append(min(max(Fraction(str(r["X"])),
+                         (1 + Fraction(str(r["g"]))) * sum(x[-r["lookback"]:]) / r["lookback"])
+                     for r in growth))
+    return x[n:]
+
+
+def exact_inflow(rules, history, check):
+    """Total inflow with no envelope, without a solver. Upper bound: the sum of inflow_limits.
+    Lower bound: a plan with one electronic credit a month at the limit, rounded down to cents
+    (recomputed from the rounded months), replayed through the engine. None if the library has no
+    growth rule on inflow or another rule catches that plan."""
+    limits = inflow_limits(rules, history)
+    if limits is None:
+        return None
+    hist, cents = {c: list(v) for c, v in history.items()}, []
+    for m in range(12):  # re-derive each month from the rounded ones before it
+        cents.append(math.floor(inflow_limits(rules, hist)[0] * 100) - 1)  # a cent clear of the limit
+        for c in hist:
+            hist[c].append(Fraction(cents[-1], 100) if c == "ELEC" else 0)
+            hist[c].pop(0)
+    days = [dict({c: 0.0 for c in CHANNELS}, **{f"n{c}": 0 for c in CHANNELS}) for _ in range(DAYS)]
+    for m, a in enumerate(cents):
+        days[MONTH_START[m] + 14].update(ELEC=a / 100, nELEC=1)
+    if not check(days):
+        return None
+    return dict(lower=sum(cents) / 100, upper=float(sum(limits)), days=days, limits=limits)
+
+
 def rules_only(rules, history, **kw):
-    """No envelope: bracket B at two inflow caps. Finite if the upper bounds agree."""
-    out = []
-    for cap in (RULES_ONLY_CAP, 2 * RULES_ONLY_CAP):
-        env = dict(in_cap=cap, cash_cap=cap, count_cap=None, ctr_avoid=True, opening_balance=0)
-        out.append(bounds(rules, env, history, **kw))
+    """No envelope. With a growth rule on inflow, its month-by-month limits hold for every quiet
+    plan, so using them as the caps loses nothing and the bounds are those of the rules alone.
+    Without one, fall back to two stand-in caps: taken as finite if the upper bounds agree."""
+    env = dict(count_cap=None, ctr_avoid=True, opening_balance=0)
+    limits = inflow_limits(rules, history)
+    if limits:
+        caps = [math.ceil(x * 100) / 100 for x in limits]
+        return dict(bounds(rules, dict(env, in_cap=caps, cash_cap=max(caps)), history, **kw), bounded=True)
+    out = [bounds(rules, dict(env, in_cap=cap, cash_cap=cap), history, **kw)
+           for cap in (RULES_ONLY_CAP, 2 * RULES_ONLY_CAP)]
     u1, u2 = out[0]["upper"], out[1]["upper"]
-    bounded = abs(u1 - u2) <= 1e-4 * max(u1, u2) + EXACT_TOL
-    return dict(out[0], bounded=bounded, upper_2x=u2)
+    return dict(out[0], bounded=abs(u1 - u2) <= 1e-4 * max(u1, u2) + EXACT_TOL, upper_2x=u2)

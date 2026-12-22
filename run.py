@@ -14,6 +14,7 @@ Every figure is a range [lower, upper]; one number means the two bounds meet.
 
   python3 run.py                     everything (about 2 hours on 4 cores)
   python3 run.py --skip-sensitivity  headline, questions and schedules only
+  python3 run.py --inflow-only       no-envelope inflow table only, updating report.md in place
   python3 run.py --schedules-only    weekly and month-end cases only, updating report.md in place
 """
 import copy
@@ -26,7 +27,7 @@ import time
 
 from engine import evaluate, witness_transactions
 from library import OBJECTIVES, SCHEDULES, SEGMENTS, YEAR, history, library, runs_label, unmonitored
-from model import EXACT_TOL, bounds, patterns_for, rules_only
+from model import EXACT_TOL, bounds, exact_inflow, inflow_limits, patterns_for, rules_only
 
 SCALE = float(os.environ.get("AML_TIME_SCALE", 1))  # e.g. 0.1 for a quick smoke test
 MAIN_TIME = 120 * SCALE   # seconds per solve for the headline results
@@ -116,6 +117,9 @@ def job(args):
         res = bounds(rules, env, h, check=checker(rules, seg), time_limit=Q_TIME, threads=1, block=True)
         return (kind, seg, payload, (res["lower"], res["upper"]))
     elif kind == "question_ro":  # an inflow question with no envelope
+        res = exact_inflow(rules, h, checker(rules, seg)) if payload == "IN" else None
+        if res:
+            return (kind, seg, payload, (res["lower"], res["upper"], True))
         res = rules_only(rules, h, check=checker(rules, seg), time_limit=Q_TIME, threads=1,
                          objective=payload, patterns=patterns_for(payload), block=False)
         return (kind, seg, payload, (res["lower"], res["upper"], res["bounded"]))
@@ -141,6 +145,7 @@ def main():
         alerts, escapes, issues = evaluate(rules, txns, h, s["envelope"]["ctr_avoid"])
         main_res[seg] = dict(res=res, txns=txns, alerts=alerts, escapes=escapes, issues=issues)
         write_csv(seg, txns)
+        write_inflow_witness(seg)
         mo_rules = [r for r in rules if r["window"] == "month"]
         mo = bounds(mo_rules, s["envelope"], h, time_limit=MAIN_TIME, check=checker(mo_rules, seg))
         monthly_only[seg] = (mo["lower"], mo["upper"])
@@ -402,20 +407,7 @@ def write_questions(w, segs, by):
         w(f"| {seg} | " + " | ".join(rng(*q[(o, "daily")]) for o in QUESTIONS) +
           f" | {money(12 * e['in_cap'])} | {money(12 * e['cash_cap'])} |")
     w("")
-    w("Inflow with no envelope (rules only, monthly inflow capped at $10M as a stand-in for no limit):\n")
-    w("| Segment | " + " | ".join(OBJECTIVES[o].capitalize() for o in INFLOW_RO) + " |")
-    w("|---|" + "---|" * len(INFLOW_RO))
-    for seg in segs:
-        cells = []
-        for o in INFLOW_RO:
-            lo, up, bounded = by[("question_ro", seg)][o]
-            cells.append(rng(lo, up) if bounded else f"at least {money(lo)}, rising with the cap")
-        w(f"| {seg} | " + " | ".join(cells) + " |")
-    w("")
-    w("R21 (growth in total inflow) is the only rule that limits how much can come in overall: each "
-      "month may exceed the average of the previous three by up to its growth threshold, so inflow "
-      "can compound. Over 12 months that is finite, but where it passes the stand-in cap the figure "
-      "is only a floor.\n")
+    write_inflow(w, segs, {(seg, o): inflow_cell(by[("question_ro", seg)][o]) for seg in segs for o in INFLOW_RO})
     w("- **Flow-through** (the smaller of total in and total out) equals *sent out in total*: the "
       "account starts empty and never goes negative, so every dollar sent out came in first.")
     w("- Where *received* or *deposited in cash* equals the envelope, no rule limits it: the "
@@ -447,6 +439,52 @@ def write_schedules(w, segs, cells):
         for obj in QUESTIONS:
             w(f"| {seg} | {OBJECTIVES[obj]} | " + " | ".join(cells[(seg, obj, s)] for s in SCHEDULES) + " |")
     w("")
+
+
+def inflow_cell(v):
+    lo, up, bounded = v
+    return rng(lo, up) if bounded else f"at least {money(lo)}, rising with the cap"
+
+
+def write_inflow(w, segs, cells):
+    w("Inflow with no envelope (rules only):\n")
+    w("| Segment | " + " | ".join(OBJECTIVES[o].capitalize() for o in INFLOW_RO) + " | Total inflow in month 12 alone |")
+    w("|---|" + "---|" * (len(INFLOW_RO) + 1))
+    for seg in segs:
+        limits = inflow_limits(library(seg), history(seg))
+        w(f"| {seg} | " + " | ".join(cells[(seg, o)] for o in INFLOW_RO) +
+          f" | {money(float(limits[-1])) if limits else '-'} |")
+    w("")
+    w("R21 (growth in total inflow) is the only rule that limits how much can come in overall. It allows "
+      "each month the larger of X and 2.5 times the average of the previous three, so inflow can compound. "
+      "Receiving more in one month only raises the later limits, so taking the maximum every month is "
+      "optimal: the total is exact, computed without a solver, and replayed through the engine "
+      "(`witness/<segment>_inflow_no_envelope.csv`). The same monthly limits serve as the inflow caps in "
+      "every other no-envelope figure, so none of them depends on an assumed cap. The size of these "
+      "totals shows how weak a growth rule is on its own, not what a real customer could do.\n")
+
+
+def write_inflow_witness(seg):
+    rules, h = library(seg), history(seg)
+    res = exact_inflow(rules, h, checker(rules, seg))
+    if res:
+        write_csv(seg + " inflow no envelope", witness_transactions(res["days"]))
+
+
+def inflow_only():
+    """Recompute the no-envelope inflow table and replace it in report.md."""
+    segs, text = list(SEGMENTS), open("report.md").read()
+    i, j = text.index("Inflow with no envelope"), text.index("- **Flow-through**")
+    cells = {}
+    with mp.get_context("spawn").Pool(4) as pool:
+        for _, seg, o, v in pool.imap_unordered(job, [("question_ro", s, o) for s in segs for o in INFLOW_RO]):
+            cells[(seg, o)] = inflow_cell(v)
+            print(f"{seg} {o}: {v[0]:,.2f} to {v[1]:,.2f}", flush=True)
+    for seg in segs:
+        write_inflow_witness(seg)
+    L = []
+    write_inflow(L.append, segs, cells)
+    open("report.md", "w").write(text[:i] + "\n".join(L) + "\n" + text[j:])
 
 
 def schedules_only():
@@ -561,4 +599,9 @@ def _compress(ms):
 
 
 if __name__ == "__main__":
-    schedules_only() if "--schedules-only" in sys.argv else main()
+    if "--schedules-only" in sys.argv:
+        schedules_only()
+    elif "--inflow-only" in sys.argv:
+        inflow_only()
+    else:
+        main()

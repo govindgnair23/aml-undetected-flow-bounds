@@ -24,15 +24,15 @@ The same library and envelope, asked a different question: the most a customer c
 | Small business | $853,984 | $3,239,988 | $3,600,000 | $1,047,999 – $1,074,000 | $1,079,988 | $3,600,000 | $1,200,000 |
 | High net worth | $3,423,636 – $3,429,462 | $14,917,478 – $15,142,500 | $16,824,998 | $599,988 | $3,524,998 | $18,000,000 | $600,000 |
 
-Inflow with no envelope (rules only, monthly inflow capped at $10M as a stand-in for no limit):
+Inflow with no envelope (rules only):
 
-| Segment | Received in total | Received from high-risk jurisdictions |
-|---|---|---|
-| Retail | $7,422,649 – $7,423,200 | $107,989 |
-| Small business | at least $65,219,866, rising with the cap | $1,751,249 |
-| High net worth | at least $79,439,616, rising with the cap | $3,524,998 |
+| Segment | Received in total | Received from high-risk jurisdictions | Total inflow in month 12 alone |
+|---|---|---|---|
+| Retail | $7,423,188 | $107,989 | $2,921,906 |
+| Small business | $189,309,071 | $1,751,249 | $74,525,148 |
+| High net worth | $405,947,055 | $3,524,998 | $159,804,581 |
 
-R21 (growth in total inflow) is the only rule that limits how much can come in overall: each month may exceed the average of the previous three by up to its growth threshold, so inflow can compound. Over 12 months that is finite, but where it passes the stand-in cap the figure is only a floor.
+R21 (growth in total inflow) is the only rule that limits how much can come in overall. It allows each month the larger of X and 2.5 times the average of the previous three, so inflow can compound. Receiving more in one month only raises the later limits, so taking the maximum every month is optimal: the total is exact, computed without a solver, and replayed through the engine (`witness/<segment>_inflow_no_envelope.csv`). The same monthly limits serve as the inflow caps in every other no-envelope figure, so none of them depends on an assumed cap. The size of these totals shows how weak a growth rule is on its own, not what a real customer could do.
 
 - **Flow-through** (the smaller of total in and total out) equals *sent out in total*: the account starts empty and never goes negative, so every dollar sent out came in first.
 - Where *received* or *deposited in cash* equals the envelope, no rule limits it: the customer's plausible inflow does, and the bound is only as good as that assumption.

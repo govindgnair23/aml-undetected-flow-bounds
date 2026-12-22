@@ -30,7 +30,8 @@ python3 run.py
 ```
 
 A full run takes about 2 hours on 4 cores. `python3 run.py --schedules-only` reruns just the
-weekly and month-end cases and updates that section. `python3 run.py --skip-sensitivity` skips the
+weekly and month-end cases and updates that section. `--inflow-only` does the
+same for the no-envelope inflow table (about a minute). `python3 run.py --skip-sensitivity` skips the
 per-rule sensitivity analyses, and `AML_TIME_SCALE=0.1` shortens every solve for a smoke test.
 
 ## Rules, windows and the envelope
@@ -96,6 +97,10 @@ A rolling standard-deviation baseline is not linear in the plan. With 3 baseline
 deviations from their mean lie in a plane, so the sd is bracketed by measuring their length
 along 24 directions: the witness uses a measurement that never exceeds the true sd, and the
 relaxation one that never falls below it (dividing by cos 7.5°). Both stay MILPs.
+
+With no envelope, the growth rule on total inflow (R21) still limits each month to the larger of X
+and 2.5 times the average of the previous three. Those limits are computed exactly and used as the
+inflow caps; the most that can be received in total is simply their sum.
 
 When the two meet, B is known. This split also suits the Lean plan: the relaxation is the
 soundness side, and the witness is the tightness side.
