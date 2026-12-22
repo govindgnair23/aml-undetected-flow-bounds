@@ -14,6 +14,7 @@ Every figure is a range [lower, upper]; one number means the two bounds meet.
 
   python3 run.py                     everything (about 2 hours on 4 cores)
   python3 run.py --skip-sensitivity  headline, questions and schedules only
+  python3 run.py --schedules-only    weekly and month-end cases only, updating report.md in place
 """
 import copy
 import csv
@@ -420,8 +421,13 @@ def write_questions(w, segs, by):
     w("- Where *received* or *deposited in cash* equals the envelope, no rule limits it: the "
       "customer's plausible inflow does, and the bound is only as good as that assumption.\n")
 
+    write_schedules(w, segs, {(seg, obj, s): rng(*v) for seg in segs
+                              for (obj, s), v in by[("question", seg)].items()})
+
+
+def write_schedules(w, segs, cells):
     w("## Run schedules\n")
-    w("The same questions with the rolling rules (R12-R16) evaluated less often, each run over the "
+    w("The same questions with the rolling rules (R12-R16 and R22) evaluated less often, each run over the "
       "same lookback ending on the run day. R17 (one day) still runs daily. The monthly rules do "
       "not change. Days a rule never looks at are listed in `RULES.md`.\n")
     sample = {s: {r["id"]: r for r in library(segs[0], s)} for s in SCHEDULES}
@@ -438,10 +444,37 @@ def write_questions(w, segs, by):
     w("| Segment | Question | " + " | ".join(SCHEDULES) + " |")
     w("|---|---|" + "---|" * len(SCHEDULES))
     for seg in segs:
-        q = by[("question", seg)]
         for obj in QUESTIONS:
-            w(f"| {seg} | {OBJECTIVES[obj]} | " + " | ".join(rng(*q[(obj, s)]) for s in SCHEDULES) + " |")
+            w(f"| {seg} | {OBJECTIVES[obj]} | " + " | ".join(cells[(seg, obj, s)] for s in SCHEDULES) + " |")
     w("")
+
+
+def schedules_only():
+    """Recompute the weekly and month-end cases and replace that section of report.md. The daily
+    column does not depend on the other schedules, so it is kept from the existing report."""
+    t0, segs = time.time(), list(SEGMENTS)
+    text = open("report.md").read()
+    i, j = text.index("## Run schedules\n"), text.index("## Standard-deviation rule\n")
+    names, cells = {v: k for k, v in OBJECTIVES.items()}, {}
+    for line in text[i:j].splitlines():
+        col = [c.strip() for c in line.strip("|").split("|")]
+        if line.startswith("|") and col[0] in segs:
+            cells[(col[0], names[col[1]], "daily")] = col[2]
+    jobs = [("question", seg, (obj, s)) for seg in segs for obj in QUESTIONS for s in SCHEDULES if s != "daily"]
+    bad = []
+    with mp.get_context("spawn").Pool(4) as pool:
+        for _, seg, (obj, s), (lo, up) in pool.imap_unordered(job, jobs):
+            print(f"{seg} {obj} {s}: {rng(lo, up)} [{time.time() - t0:.0f}s]", flush=True)
+            dlo = float(cells[(seg, obj, "daily")].split(" – ")[0].strip("$").replace(",", ""))
+            if up < dlo - EXACT_TOL:
+                bad.append(f"{seg} {obj} {s}: at most {money(up)} < daily {money(dlo)}")
+            cells[(seg, obj, s)] = rng(max(lo or 0, dlo), up)  # fewer runs cannot lower B
+    if bad:
+        raise SystemExit("inconsistent, report.md not changed:\n" + "\n".join(bad))
+    L = []
+    write_schedules(L.append, segs, cells)
+    open("report.md", "w").write(text[:i] + "\n".join(L) + "\n" + text[j:])
+    print(f"done in {time.time() - t0:.0f}s, all consistent -> report.md")
 
 
 def write_zscore(w, segs, main_res, by):
@@ -528,4 +561,4 @@ def _compress(ms):
 
 
 if __name__ == "__main__":
-    main()
+    schedules_only() if "--schedules-only" in sys.argv else main()

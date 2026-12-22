@@ -53,14 +53,14 @@ A rolling rule looks only at the days its runs cover. When the lookback is short
 | weekly | R15 | weekly, Sun | 7 days | none |
 | weekly | R16 | weekly, Sun | 30 days | none |
 | weekly | R17 | daily | 1 day | none |
-| weekly | R22 | daily | 7 days | none |
+| weekly | R22 | weekly, Sun | 7 days | none |
 | month-end | R12 | monthly, last day | 7 days | 281 days: 1-24 Jan, 1-21 Feb, 1-24 Mar, ... (12 gaps) |
 | month-end | R13 | monthly, last day | 7 days | 281 days: 1-24 Jan, 1-21 Feb, 1-24 Mar, ... (12 gaps) |
 | month-end | R14 | monthly, last day | 7 days | 281 days: 1-24 Jan, 1-21 Feb, 1-24 Mar, ... (12 gaps) |
 | month-end | R15 | monthly, last day | 7 days | 281 days: 1-24 Jan, 1-21 Feb, 1-24 Mar, ... (12 gaps) |
 | month-end | R16 | monthly, last day | 30 days | 7 days: 1 Jan, 1 Mar, 1 May, ... (7 gaps) |
 | month-end | R17 | daily | 1 day | none |
-| month-end | R22 | daily | 7 days | none |
+| month-end | R22 | monthly, last day | 7 days | 281 days: 1-24 Jan, 1-21 Feb, 1-24 Mar, ... (12 gaps) |
 
 ## Thresholds by segment
 

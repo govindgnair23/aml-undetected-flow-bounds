@@ -39,11 +39,11 @@ R21 (growth in total inflow) is the only rule that limits how much can come in o
 
 ## Run schedules
 
-The same questions with the rolling rules (R12-R16) evaluated less often, each run over the same lookback ending on the run day. R17 (one day) still runs daily. The monthly rules do not change. Days a rule never looks at are listed in `RULES.md`.
+The same questions with the rolling rules (R12-R16 and R22) evaluated less often, each run over the same lookback ending on the run day. R17 (one day) still runs daily. The monthly rules do not change. Days a rule never looks at are listed in `RULES.md`.
 
 - **daily**: R12, R13, R14, R15, R16, R17, R22 daily. Days not monitored: none.
-- **weekly**: R12, R13, R14, R15, R16 weekly, Sun; R17, R22 daily. Days not monitored: none.
-- **month-end**: R12, R13, R14, R15, R16 monthly, last day; R17, R22 daily. Days not monitored: R12 281 days, R13 281 days, R14 281 days, R15 281 days, R16 7 days.
+- **weekly**: R12, R13, R14, R15, R16, R22 weekly, Sun; R17 daily. Days not monitored: none.
+- **month-end**: R12, R13, R14, R15, R16, R22 monthly, last day; R17 daily. Days not monitored: R12 281 days, R13 281 days, R14 281 days, R15 281 days, R16 7 days, R22 281 days.
 
 | Segment | Question | daily | weekly | month-end |
 |---|---|---|---|---|

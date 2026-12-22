@@ -29,7 +29,8 @@ python3 signoff.py
 python3 run.py
 ```
 
-A full run takes about 2 hours on 4 cores. `python3 run.py --skip-sensitivity` skips the
+A full run takes about 2 hours on 4 cores. `python3 run.py --schedules-only` reruns just the
+weekly and month-end cases and updates that section. `python3 run.py --skip-sensitivity` skips the
 per-rule sensitivity analyses, and `AML_TIME_SCALE=0.1` shortens every solve for a smoke test.
 
 ## Rules, windows and the envelope

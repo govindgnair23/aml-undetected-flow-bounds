@@ -229,6 +229,9 @@ def library(segment, schedule="daily", baseline=None):
         if baseline and r["type"] == "amount_zscore":
             r["baseline"] = baseline
         if r["window"] != "month":
+            # a multi-day rule missing from a schedule would silently keep running daily
+            assert schedule == "daily" or r["window"] == 1 or r["id"] in SCHEDULES[schedule], \
+                f"{r['id']} is missing from the {schedule} schedule"
             r["runs"] = SCHEDULES[schedule].get(r["id"], "daily")
     return rules
 
@@ -301,10 +304,10 @@ SCHEDULES = {
     "daily": {},
     # a weekly batch: 7-day rules become back-to-back weeks, the 30-day rule runs once a week
     "weekly": {"R12": ("weekly", "Sun"), "R13": ("weekly", "Sun"), "R14": ("weekly", "Sun"),
-               "R15": ("weekly", "Sun"), "R16": ("weekly", "Sun")},
+               "R15": ("weekly", "Sun"), "R16": ("weekly", "Sun"), "R22": ("weekly", "Sun")},
     # a month-end batch: the same lookbacks, evaluated only on the last day of each month
     "month-end": {"R12": ("monthly", "last"), "R13": ("monthly", "last"), "R14": ("monthly", "last"),
-                  "R15": ("monthly", "last"), "R16": ("monthly", "last")},
+                  "R15": ("monthly", "last"), "R16": ("monthly", "last"), "R22": ("monthly", "last")},
 }
 
 
