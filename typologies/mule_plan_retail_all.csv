@@ -1,3 +1,10 @@
 date,account,channel,sender,amount
-02 Feb,1,CASH,,9995.00
-03 Feb,2,OUT,,9995.00
+10 Jan,3,CASH,,10.00
+11 Jan,1,CASH,,10.00
+11 Jan,3,CASH,,10.00
+12 Jan,1,CASH,,10.00
+13 Jan,1,CASH,,3301.67
+13 Jan,2,CASH,,3331.67
+14 Jan,1,CASH,,10.00
+14 Jan,3,CASH,,3311.67
+14 Jan,1,OUT,,9995.00

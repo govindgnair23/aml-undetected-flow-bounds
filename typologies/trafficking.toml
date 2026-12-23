@@ -1,0 +1,131 @@
+# Human trafficking typology: proceeds of sexual exploitation. Forced labour looks different in the data
+# (payroll, wages, recruitment fees) and would need its own file.
+# Everything the answer rests on is in this file. All amounts and thresholds are illustrative.
+name = "Human trafficking (sexual exploitation proceeds)"
+question = "How much can pass through one customer each month, month after month, with no alert?"
+segments = ["Retail", "Small business"]
+views = ["received", "part", "all"]   # received = all money coming in; part/all = money that also leaves
+
+[assumptions]
+window_days = 30             # the period: one month of 30 days
+repeats = true               # the same schedule repeats every month
+accounts = 2                 # accounts the customer holds
+payment_limit = 300          # most in one electronic payment
+sender_limit = 900           # most one payer sends in a month
+payments_per_day = 10        # most electronic payments received in a day, over all accounts
+own_transfers = true         # money can move between the customer's own accounts, and the rules ignore those transfers
+account_status = "established"
+funding = ["electronic", "cash"]
+
+[sweeps]                     # the report tries these values
+accounts = [1, 2, 4]
+sender_limit = [300, 900, 1500, 0]
+payment_limit = [100, 200, 300, 500]
+payments_per_day = [3, 5, 10, 20]
+
+# Existing rules that look at cash, many credits, or money moving through.
+[[rules]]
+id = "R05"
+scope = "account"
+[[rules]]
+id = "R07"
+scope = "account"
+[[rules]]
+id = "R10"
+scope = "account"
+[[rules]]
+id = "R12"
+scope = "account"
+[[rules]]
+id = "R13"
+scope = "account"
+[[rules]]
+id = "R15"
+scope = "account"
+[[rules]]
+id = "R17"
+scope = "account"
+
+# Rules added for this typology, each built on a published indicator. Thresholds are ours, not the source's.
+[[rules]]
+id = "T01"
+name = "Many payers (30 days)"
+type = "sender_count"
+window = 30
+k = 15
+X = { Retail = 3000, "Small business" = 15000 }
+scope = "customer"
+added = true
+basis = "Multiple P2P transfers from accounts with no previous relationship: [FinCEN, May 2026](https://www.fincen.gov/system/files/2026-05/FinCEN-WCHT-Notice.pdf)"
+[[rules]]
+id = "T02"
+name = "Frequent electronic credits (7 days)"
+type = "amount_count"
+grp = "ELEC"
+window = 7
+k = 10
+X = { Retail = 1500, "Small business" = 7500 }
+scope = "customer"
+added = true
+basis = "Frequent P2P transfers from multiple accounts: same FinCEN notice"
+[[rules]]
+id = "T03"
+name = "Mostly cash (30 days)"
+type = "amount_share"
+num = "CASH"
+den = "IN"
+window = 30
+p = 0.5
+X = { Retail = 4000, "Small business" = 20000 }
+scope = "customer"
+added = true
+basis = "Frequent cash deposits and no ACH payments; activity almost always in cash: [FinCEN, Oct 2020](https://www.fincen.gov/system/files/advisory/2020-10-15/Advisory%20Human%20Trafficking%20508%20FINAL_0.pdf)"
+[[rules]]
+id = "T04"
+name = "Frequent cash deposits (30 days)"
+type = "amount_count"
+grp = "CASH"
+window = 30
+k = 6
+X = { Retail = 3000, "Small business" = 15000 }
+scope = "customer"
+added = true
+basis = "Frequent cash deposits at ATMs, then quick transfers out: FinCEN, May 2026"
+[[rules]]
+id = "T05"
+name = "Deposits followed by payments out (30 days)"
+type = "flow_through"
+src = "IN"
+dst = "OUT"
+x_on = "dst"
+window = 30
+p = 0.5
+X = { Retail = 6000, "Small business" = 40000 }
+scope = "customer"
+added = true
+basis = "Deposits followed rapidly by withdrawals, bill payments or transfers: [FINTRAC, Jul 2021](https://fintrac-canafe.canada.ca/intel/operation/oai-hts-2021-eng)"
+
+[[missing]]
+name = "Time of day"
+needs = "Transaction time"
+basis = "ATM cash between 10pm and 5am: FinCEN, May 2026"
+[[missing]]
+name = "Travel, lodging and living costs"
+needs = "Merchant type on card payments"
+basis = "Unusual spending on hotels, transport and essentials: FinCEN, Oct 2020 and May 2026"
+[[missing]]
+name = "Payment memos"
+needs = "Memo text"
+basis = "Vague references disguising payment for commercial sex: FinCEN, May 2026"
+[[missing]]
+name = "Adverts and shared contact details"
+needs = "Phone, email and address, matched to external data"
+basis = "Identifiers shared with commercial sex advertisements: FinCEN, Oct 2020"
+[[missing]]
+name = "Linked customers"
+needs = "Links between customers"
+basis = "Consolidating funds received by others: FinCEN, May 2026"
+[[missing]]
+name = "Deposits in one area, withdrawals in another"
+needs = "Location of cash activity"
+basis = "Funnel accounts: FinCEN, Oct 2020"

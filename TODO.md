@@ -62,7 +62,10 @@
 - [x] Several accounts held by one customer: rules run per account against rules run per customer.
 - [x] Assumptions and rules in a file per typology, read by one optimiser.
 - [x] Senders: limit per sender, number of senders, share from one sender.
-- [ ] Second typology file (human trafficking), to test that the design carries over.
+- [x] Second typology file: human trafficking (sexual exploitation proceeds), a repeating monthly pattern.
+- [ ] Forced labour as its own file (payroll, wages, recruitment fees).
+- [ ] Linked customers: several people's accounts feeding one person.
+- [ ] Genuine business in the same accounts, which can hide more.
 - [ ] App on top: choose a typology, edit the assumptions, see the maximum and the plan.
 - [ ] Repeated episodes over 90 days with several accounts and senders.
 - [x] New and dormant account rules (as an account status, not a date).

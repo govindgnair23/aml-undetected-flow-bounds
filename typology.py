@@ -6,7 +6,8 @@ the most a customer can move through their accounts in one episode with no alert
   python3 typology.py typologies/mule.toml --ask --set sender_limit=5000 --set accounts=2
   python3 typology.py typologies/mule.toml --ask --without M01,M02 --scope customer
 
-An episode is a few days long, so the model works on real days. Accounts are separate columns; rules with
+The period is either one episode of a few days, or (repeats = true) a 30-day month whose schedule is the same
+every month, so windows wrap from the end of the month to its start. The model works on single days. Accounts are separate columns; rules with
 scope "account" bind each column, rules with scope "customer" bind their sum. Senders are counted, not
 tracked one by one: m senders can carry a total T, each under the limit V and under a share p of it, iff
 T <= m*V and m >= 1/p (split it equally). The upper bound uses only those facts. The plan then assigns real
@@ -18,6 +19,7 @@ import csv
 import datetime
 import math
 import tomllib
+from dataclasses import replace
 
 import pulp
 
@@ -31,16 +33,24 @@ MID = 9         # an episode starting here is inside one month
 TIME = 20       # seconds per solve
 NO_HISTORY = {c: [0, 0, 0] for c in CHANNELS}  # the episode starts after a quiet week, the worst case
 # "free": any credits, assigned afterwards. "same": every batch of credits (one account, one day) has one equal
-# credit from each sender. "distinct": every credit has its own sender.
-PATTERNS = ("free", "same", "distinct")
+# credit from each sender. "distinct": every credit has its own sender. "full": credits are
+# capped at an even split of the sender limit, so every sender can reach it.
+PATTERNS = ("free", "full", "same", "distinct")
 SENDER_RULES = ("sender_count", "sender_share")
 KNOWN = {"window_days", "accounts", "sender_limit", "own_transfers", "account_status", "funding"}
+OPTIONAL = {"repeats": False, "payment_limit": 0, "payments_per_day": 0}  # 0 = no limit
+VIEWS = {"all": "all", "part": "some stays", "received": "money received"}
+REPLAY = [30] * 4  # a repeating month is replayed four times; the first (start-up) month is judged separately
 
 
 def load(path):
     spec = tomllib.load(open(path, "rb"))
-    if set(spec["assumptions"]) != KNOWN:
-        raise SystemExit(f"assumptions must be exactly {sorted(KNOWN)}")
+    given = set(spec["assumptions"])
+    if not KNOWN <= given or given - KNOWN - set(OPTIONAL):
+        raise SystemExit(f"assumptions must be {sorted(KNOWN)}, and optionally {sorted(OPTIONAL)}")
+    spec["assumptions"] = dict(OPTIONAL, **spec["assumptions"])
+    spec.setdefault("segments", list(SEGMENTS))
+    spec.setdefault("views", ["all", "part"])
     return spec
 
 
@@ -51,7 +61,9 @@ def rules_for(spec, seg, status):
             continue
         full = dict(r, X=r["X"][seg]) if "type" in r else dict(lib[r["id"]], scope=r["scope"])
         if full["type"] in SENDER_RULES and full["window"] < spec["assumptions"]["window_days"]:
-            raise SystemExit(f"{r['id']}: a sender rule needs a window at least as long as the episode")
+            raise SystemExit(f"{r['id']}: a sender rule needs a window at least as long as the period")
+        if spec["assumptions"]["repeats"] and full["window"] != "month" and full["window"] > 30:
+            raise SystemExit(f"{r['id']}: a repeating month needs windows of at most 30 days")
         if full["type"] in ("amount_growth", "amount_zscore") or {full.get(k) for k in ("grp", "num", "den")} & {"HR", "HRIN", "FW"}:
             raise SystemExit(f"{r['id']}: long-run and high-risk-country rules are not supported here")
         out.append(full)
@@ -63,10 +75,11 @@ def limits_for(spec, seg):
 
 
 class EpisodeMILP(GridMILP):
-    def __init__(self, rules, lim, a, start, mode, leaves, pattern="free"):
+    def __init__(self, rules, lim, a, start, mode, leaves, pattern="free", margin=MARGIN):
         self.pattern = pattern
-        self.hist, self.mode, self.mg, self.k = NO_HISTORY, mode, MARGIN if mode == "lower" else 0.0, 0
+        self.hist, self.mode, self.mg, self.k = NO_HISTORY, mode, margin if mode == "lower" else 0.0, 0
         self.A, self.X, V = a["accounts"], a["window_days"], a["sender_limit"]
+        self.repeats, one = a["repeats"], min([v for v in (V, a["payment_limit"]) if v], default=0)
         self.grid = [(d, 1) for _ in range(self.A) for d in range(start, start + self.X)]
         self.month_of = [MONTH_OF_DAY[d] for d, _ in self.grid]
         self.prob = P = pulp.LpProblem("episode", pulp.LpMaximize)
@@ -80,17 +93,19 @@ class EpisodeMILP(GridMILP):
         self.cnt = {c: [pulp.LpVariable(f"n_{c}_{i}", 0, ncap if ub[c] else 0, cat="Integer") for i in I] for c in CHANNELS}
         for i in I:
             for c in ("DOM", "ELEC", "CASHB", "CASHL"):
-                most = min(ub[c], V) if c == "ELEC" and V else ub[c]
+                most = min(ub[c], one) if c == "ELEC" and one else ub[c]
                 P += self.amt[c][i] <= most * self.cnt[c][i]
                 P += self.amt[c][i] >= (MIN_TXN if lower else 0) * self.cnt[c][i]
             P += self.amt["CASHB"][i] >= BAND_LOW * self.cnt["CASHB"][i]
             P += self.amt["CASHL"][i] <= (BAND_LOW - (0.01 if lower else 0)) * self.cnt["CASHL"][i]
-        # customer limits, over all accounts (an episode is shorter than 30 days)
+        # customer limits, over all accounts (the period is at most 30 days)
         P += self.S("IN", I) <= cap
         P += self.S("CASH", I) <= lim["cash_cap"]
         P += self.N("IN", I) + self.N("OUT", I) <= ncap
         for t in range(self.X):
             P += self.S("CASH", self.day(t)) <= ctr
+            if a["payments_per_day"]:
+                P += self.N("ELEC", self.day(t)) <= a["payments_per_day"]
         # money leaves after it arrives: from the same account, or from any if own transfers are allowed
         for pool in ([list(I)] if a["own_transfers"] else self.acct):
             for t in range(self.X):
@@ -112,7 +127,10 @@ class EpisodeMILP(GridMILP):
                 for i in ps:
                     P += self.cnt["ELEC"][i] <= self.m[q]
         need = max([math.ceil(1 / r["p"] - 1e-9) for r in rules if r["type"] == "sender_share"], default=1)
-        for i in I if pattern != "free" else ():
+        if pattern == "full":
+            for i in I:
+                P += self.amt["ELEC"][i] <= V / math.ceil(V / one) * self.cnt["ELEC"][i]
+        for i in I if pattern in ("same", "distinct") else ():
             on, n = pulp.LpVariable(f"batch_{i}", cat="Binary"), self.cnt["ELEC"][i]
             P += n <= ncap * on
             if pattern == "same":
@@ -127,10 +145,10 @@ class EpisodeMILP(GridMILP):
         if not any(r["scope"] == "account" and r["type"] == "single_txn" for r in rules):  # accounts are alike
             for q in range(self.A - 1):
                 P += self.S("IN", self.acct[q]) >= self.S("IN", self.acct[q + 1])
-        self.active = None
+        self.largest = {"ELEC": min(one, cap) if one else cap, "CASH": cash, "CASHB": cash}  # biggest single payment
         for r in rules:
             self._encode(r)
-        self.B = self.S("OUT", I)
+        self.B = self.S("IN" if leaves == "received" else "OUT", I)
         P += (self.B - 1e-6 * self.S("IN", I) - 1e-3 * (self.N("IN", I) + self.N("OUT", I))) if lower else self.B
 
     def day(self, t):
@@ -138,14 +156,25 @@ class EpisodeMILP(GridMILP):
 
     def _windows(self, r):
         """Every real window (nothing happens outside the episode), split by account unless customer-wide."""
-        mode, self.mode = self.mode, "lower"
-        base = super()._windows(r)
-        self.mode = mode
+        if self.repeats:
+            n, W = self.X, r["window"]
+            sets = [range(n)] if W in ("month", n) else [{(e - j) % n for j in range(W)} for e in range(n)]
+            base = [([i for i in range(len(self.grid)) if i % n in s], 0) for s in sets]
+        else:
+            mode, self.mode = self.mode, "lower"
+            base = super()._windows(r)
+            self.mode = mode
         if r["scope"] == "customer":
             return base
         return [([i for i in ps if i // self.X == q], h) for ps, h in base if ps for q in range(self.A)]
 
     def _encode(self, r):
+        if r["type"] == "amount_count" and r["X"] > 0 and r["grp"] in self.largest:
+            # implied by the rule, and speeds up the proof: a quiet window holds at most X dollars or k - 1 payments
+            most = max(r["X"], (r["k"] - 1) * self.largest[r["grp"]])
+            for ps, _ in self._windows(r):
+                if ps:
+                    self.prob += self.S(r["grp"], ps) <= most
         if r["type"] not in SENDER_RULES:
             return super()._encode(r)
         groups = [(list(range(len(self.grid))), self.M)] if r["scope"] == "customer" else list(zip(self.acct, self.m))
@@ -165,8 +194,9 @@ class EpisodeMILP(GridMILP):
             self._any([quiet, ok])
 
 
-def build_plan(mip, rows, a, rules):
-    """Assign senders to credits: account q draws on its own m[q] of the M senders. Returns transactions."""
+def build_plan(mip, rows, a, rules, spread=False):
+    """Assign senders to credits and return transactions. Account q draws on its own m[q] of the M senders in turn,
+    or (spread) each credit, largest first, goes to whichever of the M senders has paid least so far."""
     M, X = round(mip.M.value()), mip.X
     pools, at = [], 0
     for q in range(mip.A):
@@ -178,15 +208,23 @@ def build_plan(mip, rows, a, rules):
         ptr = 0
         for i in ps:
             for _ in range(rows[i]["nELEC"]):
-                if mip.pattern == "free":
+                if mip.pattern in ("free", "full"):
                     slots.append((i, pools[q][ptr % len(pools[q])]))
                 elif mip.pattern == "same":
                     slots.append((i, 1 + sum(g == i for g, _ in slots)))
                 else:
                     slots.append((i, 1 + len(slots)))
                 ptr += 1
+    if spread and slots:
+        size, paid = {i: rows[i]["ELEC"] / rows[i]["nELEC"] for i, _ in slots}, [0.0] * M
+        batch = sorted((i for i, _ in slots), key=lambda i: -size[i])
+        slots = []
+        for i in batch:
+            s = min(range(M), key=lambda j: paid[j])
+            paid[s] += size[i]
+            slots.append((i, s + 1))
     P = pulp.LpProblem("senders", pulp.LpMinimize)
-    x = [pulp.LpVariable(f"x{j}", MIN_TXN) for j in range(len(slots))]
+    x = [pulp.LpVariable(f"x{j}", MIN_TXN, a["payment_limit"] or None) for j in range(len(slots))]
     top = pulp.LpVariable("top", 0)
     P += top
     for i, row in enumerate(rows):
@@ -223,18 +261,35 @@ def build_plan(mip, rows, a, rules):
     return tx
 
 
+def replayed(tx, rules, a):
+    """Replay through engine.py: (alerts, rules that alert only while a repeating pattern starts up, issues)."""
+    if not a["repeats"]:
+        alerts, issues = evaluate_scoped(rules, tx, NO_HISTORY)
+        return alerts, [], issues
+    again = [replace(t, day=t.day + start) for start in range(0, sum(REPLAY), 30) for t in tx]
+    found, issues = evaluate_scoped(rules, again, NO_HISTORY, REPLAY)
+    monthly = {r["id"] for r in rules if r["window"] == "month"}
+    # until day 30 the rolling windows still reach back before the pattern began
+    alerts = [x for x in found if x[0] in monthly or x[1] >= 30]
+    return alerts, sorted({x[0] for x in found} - {x[0] for x in alerts}), issues
+
+
 def verify(tx, rules, lim, a, leaves):
     """Independent of the model: alerts, customer limits, sender limit, and money leaving after it arrives."""
-    alerts, issues = evaluate_scoped(rules, tx, NO_HISTORY)
+    alerts, _, issues = replayed(tx, rules, a)
     c_in = [t for t in tx if t.channel != "DOM"]
-    by = {}
+    by, per_day, biggest = {}, {}, 0
     for t in c_in:
         if t.channel == "ELEC":
             by[t.sender] = by.get(t.sender, 0) + t.amount_cents
+            per_day[t.day] = per_day.get(t.day, 0) + 1
+            biggest = max(biggest, t.amount_cents)
     ok = (sum(t.amount_cents for t in c_in) <= lim["in_cap"] * 100
           and sum(t.amount_cents for t in c_in if t.channel == "CASH") <= lim["cash_cap"] * 100
           and len(tx) <= lim["count_cap"] and 0 not in by
           and (not a["sender_limit"] or max(by.values(), default=0) <= a["sender_limit"] * 100)
+          and (not a["payment_limit"] or biggest <= a["payment_limit"] * 100)
+          and (not a["payments_per_day"] or max(per_day.values(), default=0) <= a["payments_per_day"])
           and max(t.day for t in tx) - min(t.day for t in tx) < a["window_days"]
           and max(t.account for t in tx) <= a["accounts"])
     for q in ([None] if a["own_transfers"] else range(1, a["accounts"] + 1)):
@@ -242,38 +297,83 @@ def verify(tx, rules, lim, a, leaves):
         for t in sorted(mine, key=lambda t: (t.day, t.channel == "DOM")):
             bal += -t.amount_cents if t.channel == "DOM" else t.amount_cents
             ok = ok and bal >= -1
-        ok = ok and (leaves == "part" or abs(bal) <= 1)
+        ok = ok and (leaves != "all" or abs(bal) <= 1)
     return ok and not alerts and not issues
+
+
+def pay_out(plan, rules, lim, a):
+    """Keep a plan's incoming money as it is and choose the most that can also be paid out."""
+    mip = EpisodeMILP(rules, lim, a, 0, "lower", "part", margin=MARGIN - 1)
+    got = {}
+    for t in plan:
+        if t.channel != "DOM":
+            c = t.channel if t.channel == "ELEC" else "CASHB" if t.amount_cents >= BAND_LOW * 100 else "CASHL"
+            k = (c, (t.account - 1) * mip.X + t.day)
+            got[k] = (got.get(k, (0, 0))[0] + t.amount_cents, got.get(k, (0, 0))[1] + 1)
+    for c in ("ELEC", "CASHB", "CASHL"):
+        for i in range(len(mip.grid)):
+            cents, n = got.get((c, i), (0, 0))
+            mip.amt[c][i].lowBound = mip.amt[c][i].upBound = cents / 100
+            mip.cnt[c][i].lowBound = mip.cnt[c][i].upBound = n
+    lo = mip.solve(TIME, 1)
+    if not lo:
+        return None
+    return [t for t in plan if t.channel != "DOM"] + [
+        Txn(mip.grid[i][0], "DOM", z, i // mip.X + 1) for i, row in enumerate(lo["rows"]) if row["nDOM"] and row["DOM"] > 0.005
+        for z in split_cents(math.floor(row["DOM"] * 100 + 1e-6), row["nDOM"])]
 
 
 def solve(rules, lim, a, leaves):
     """Bracket the most that moves through the customer: dict(lower, upper, plan)."""
     starts = [MID] + ([31 - j for j in range(1, a["window_days"])] if any(r["window"] == "month" for r in rules) else [])
+    if a["repeats"]:
+        starts = [0]
     ups = []
     for s in starts:  # inside a month, or straddling a month end in each possible way
         u = EpisodeMILP(rules, lim, a, s, "upper", leaves).solve(TIME, 1)
         ups.append((u["bound"] if u else lim["in_cap"], s))
     ups.sort(key=lambda z: -z[0])
-    res = dict(upper=ups[0][0], lower=0.0, plan=None)
+    res = dict(upper=ups[0][0], lower=0.0, plan=None, startup=[])
+    if a["repeats"] and leaves == "part":  # what can leave depends on what can come in, which is easier to settle
+        come = solve(rules, lim, a, "received")
+        res["upper"] = min([res["upper"], come["upper"]] + [
+            max(r["X"], r["p"] * come["upper"]) for r in rules if r["type"] == "flow_through" and r["scope"] == "customer"
+            and r["window"] in ("month", 30) and (r["src"], r["dst"], r["x_on"]) == ("IN", "OUT", "dst")])
+        ups = [(res["upper"], 0)]
+        tx = pay_out(come["plan"], rules, lim, a) if come["plan"] else None
+        if tx and verify(tx, rules, lim, a, leaves):
+            res.update(lower=sum(t.amount_cents for t in tx if t.channel == "DOM") / 100, plan=tx,
+                       startup=replayed(tx, rules, a)[1])
     for bound, s in ups:
         if bound <= res["lower"] + EXACT_TOL:
             break
         for pattern in PATTERNS:
+            if pattern == "full" and not (a["payment_limit"] and a["sender_limit"] > a["payment_limit"]):
+                continue
             mip = EpisodeMILP(rules, lim, a, s, "lower", leaves, pattern)
             lo = mip.solve(TIME, 1)
-            tx = build_plan(mip, lo["rows"], a, rules) if lo and lo["best"] > 1 else None
-            if tx and verify(tx, rules, lim, a, leaves):
-                b = sum(t.amount_cents for t in tx if t.channel == "DOM") / 100
+            for spread in (False, True) if lo and lo["best"] > 1 else ():
+                tx = build_plan(mip, lo["rows"], a, rules, spread)
+                if not (tx and verify(tx, rules, lim, a, leaves)):
+                    continue
+                b = sum(t.amount_cents for t in tx if (t.channel == "DOM") != (leaves == "received")) / 100
                 if b > res["lower"]:
-                    res.update(lower=b, plan=tx)
-            if bound <= res["lower"] + EXACT_TOL:
+                    res.update(lower=b, plan=tx, startup=replayed(tx, rules, a)[1])
+            if bound <= max(res["lower"] + EXACT_TOL, res["lower"] * 1.02):  # another pattern has little to add
                 break
+    if a["accounts"] > 1 and res["lower"] < 0.98 * res["upper"]:  # a plan using one account is easier to find
+        one = solve(rules, lim, dict(a, accounts=1), leaves)
+        if one["lower"] > res["lower"]:
+            res.update({f: one[f] for f in ("lower", "plan", "startup")})
     return res
 
 
 def case(job):
-    """job: key, spec, segment, changes to assumptions, rule ids (None = all), scope override, leaves."""
-    key, spec, seg, change, ids, scope, leaves = job
+    """job: key, spec, segment, changes to assumptions, rule ids (None = all), scope override, leaves, and
+    optionally seconds per solve."""
+    global TIME
+    key, spec, seg, change, ids, scope, leaves = job[:7]
+    TIME = job[7] if len(job) > 7 else 20
     a = dict(spec["assumptions"], **change)
     rules = [dict(r, scope=scope or r["scope"]) for r in rules_for(spec, seg, a["account_status"]) if ids is None or r["id"] in ids]
     return key, solve(rules, limits_for(spec, seg), a, leaves)
@@ -320,7 +420,7 @@ def main():
     spec = load(a.typology)
     spec["assumptions"].update(parse_set(a.set, spec["assumptions"]))
     A = spec["assumptions"]
-    if not (1 <= A["window_days"] <= 21 and A["accounts"] >= 1 and A["account_status"] in ("established", "new", "dormant")
+    if not ((A["window_days"] == 30 if A["repeats"] else 1 <= A["window_days"] <= 21) and A["accounts"] >= 1 and A["account_status"] in ("established", "new", "dormant")
             and set(A["funding"]) <= {"electronic", "cash"} and A["funding"]):
         raise SystemExit(f"check the assumptions: {A}")
     spec["rules"] = [r for r in spec["rules"] if r["id"] not in a.without.split(",")]
@@ -328,9 +428,9 @@ def main():
         import typology_report
         return typology_report.write(a.typology, spec, a.scope)
     print(", ".join(f"{k} = {v}" for k, v in A.items()))
-    for seg in SEGMENTS:
-        inh, al, pt = (case((0, spec, seg, {}, ids, a.scope, lv))[1] for ids, lv in (((), "all"), (None, "all"), (None, "part")))
-        print(f"{seg}: no rules {rng(inh)}; with rules {rng(al)} if all leaves, {rng(pt)} if some stays")
+    for seg in spec["segments"]:
+        print(f"{seg}: no rules {rng(case((0, spec, seg, {}, (), a.scope, 'all'))[1])}; with rules " + ", ".join(
+            f"{rng(case((0, spec, seg, {}, None, a.scope, lv))[1])} ({VIEWS[lv]})" for lv in spec["views"]))
 
 
 if __name__ == "__main__":

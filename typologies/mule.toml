@@ -14,6 +14,10 @@ funding = ["electronic", "cash"]
 # [limits.Retail]
 # in_cap = 30000
 
+[sweeps]                     # the report tries these values
+accounts = [1, 2, 3, 6]
+sender_limit = [500, 1000, 2500, 5000, 10000, 0]
+
 # Rules. scope = "account" checks each account separately; "customer" checks the total over all accounts.
 # An id alone takes the rule and its thresholds from library.py. X is a dollar floor per segment.
 [[rules]]

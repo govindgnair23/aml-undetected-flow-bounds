@@ -1,0 +1,10 @@
+date,account,channel,sender,amount
+02 Jan,1,ELEC,1,300.00
+02 Jan,1,ELEC,2,300.00
+02 Jan,1,ELEC,3,300.00
+03 Jan,1,ELEC,1,300.00
+03 Jan,1,ELEC,2,300.00
+03 Jan,1,ELEC,3,300.00
+03 Jan,1,CASH,,3895.00
+10 Jan,1,ELEC,1,300.00
+25 Jan,2,OUT,,5995.00

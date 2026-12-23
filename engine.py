@@ -10,7 +10,7 @@ The engine sees one CASH channel. Whether a deposit counts as a structuring-band
 import math
 from dataclasses import dataclass
 
-from library import (BAND_LOW, CTR_LIMIT, DAYS, GROUPS, MONTH_DAYS, MONTH_OF_DAY, MONTH_START, daily_history,
+from library import (BAND_LOW, CTR_LIMIT, DAYS, GROUPS, MONTH_DAYS, MONTH_OF_DAY, daily_history,
                      run_days)
 
 # engine-side channel -> the base groups it feeds (cash is classified by amount below)
@@ -58,11 +58,15 @@ def groups_of(t):
     return [g for g, members in GROUPS.items() if base in members]
 
 
-def evaluate(rules, txns, history, ctr_avoid=True):
+def evaluate(rules, txns, history, ctr_avoid=True, months=None):
     """Return (alerts, escapes, issues).
+    months:  month lengths to use instead of the calendar year (rolling rules must then run daily)
     alerts:  list of (rule_id, period) that fire (period = month index or day index)
     escapes: {rule_id: {condition_label: [periods]}} showing which condition was false
     issues:  envelope breaches found in the transactions"""
+    month_len = months or MONTH_DAYS
+    n_days = sum(month_len)
+    month_start = [sum(month_len[:m]) for m in range(len(month_len))]
     day_tot, day_cnt, day_max = {}, {}, {}
     for t in txns:
         for g in groups_of(t):
@@ -79,7 +83,7 @@ def evaluate(rules, txns, history, ctr_avoid=True):
         return sum(day_cnt.get((g, d), 0) for d in days)
 
     def month_days(m):
-        return range(MONTH_START[m], MONTH_START[m] + MONTH_DAYS[m])
+        return range(month_start[m], month_start[m] + month_len[m])
 
     def month_tot(g, m):
         if m < 0:
@@ -88,7 +92,7 @@ def evaluate(rules, txns, history, ctr_avoid=True):
 
     issues = []
     if ctr_avoid:
-        for d in range(DAYS):
+        for d in range(n_days):
             if day_tot.get(("CASH", d), 0) >= CTR_LIMIT * 100:
                 issues.append(f"cash of {day_tot[('CASH', d)] / 100:,.2f} on day {d + 1} reaches the CTR limit")
 
@@ -102,13 +106,13 @@ def evaluate(rules, txns, history, ctr_avoid=True):
         esc = escapes.setdefault(r["id"], {})
         ty = r["type"]
         if r["window"] == "month" or ty in ("single_txn", "amount_growth", "amount_zscore"):
-            periods = [(m, list(month_days(m)), 0) for m in range(12)]
+            periods = [(m, list(month_days(m)), 0) for m in range(len(month_len))]
             if ty == "single_txn":
-                periods = [(d, [d], 0) for d in range(DAYS)]
+                periods = [(d, [d], 0) for d in range(n_days)]
         else:  # one window per run day, over the W days ending that day
             W = r["window"]
-            periods = [(e, list(range(max(0, e - W + 1), min(e, DAYS - 1) + 1)), max(0, W - 1 - e))
-                       for e in run_days(r)]
+            periods = [(e, list(range(max(0, e - W + 1), min(e, n_days - 1) + 1)), max(0, W - 1 - e))
+                       for e in (range(n_days) if months else run_days(r))]
         for key, days, h in periods:
             if ty == "single_txn":
                 biggest = max((day_max.get((r["grp"], d), 0) for d in days), default=0) / 100
@@ -164,12 +168,12 @@ def evaluate(rules, txns, history, ctr_avoid=True):
     return alerts, escapes, issues
 
 
-def evaluate_scoped(rules, txns, history):
+def evaluate_scoped(rules, txns, history, months=None):
     """Rules with a scope: "account" rules see one account at a time, "customer" rules see them all.
     Returns (rule id, period, account or "customer") for every alert, and the daily cash issues."""
     alerts = []
     for a in sorted({t.account for t in txns}):
-        found = evaluate([r for r in rules if r["scope"] == "account"], [t for t in txns if t.account == a], history)[0]
+        found = evaluate([r for r in rules if r["scope"] == "account"], [t for t in txns if t.account == a], history, months=months)[0]
         alerts += [(i, p, a) for i, p in found]
-    found, _, issues = evaluate([r for r in rules if r["scope"] == "customer"], txns, history)
+    found, _, issues = evaluate([r for r in rules if r["scope"] == "customer"], txns, history, months=months)
     return alerts + [(i, p, "customer") for i, p in found], issues
