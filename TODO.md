@@ -57,10 +57,15 @@
 - [ ] Lean: prove once that the relaxations are valid, check certificates against a Lean specification of
       the rules, and start with the toy structuring library.
 
-## Typologies (`mule.py`)
+## Typologies (`typology.py`, `mule.py`)
 - [x] Money mule, one account: X-day episode and 90 days, inherent against residual, value of each rule.
-- [ ] Several accounts held by one customer: rules run per account against rules run per customer.
-- [ ] Missing mule rules (new account, dormant account, number of senders, first-time payee): need account
-      dates and counterparties in the model.
+- [x] Several accounts held by one customer: rules run per account against rules run per customer.
+- [x] Assumptions and rules in a file per typology, read by one optimiser.
+- [x] Senders: limit per sender, number of senders, share from one sender.
+- [ ] Second typology file (human trafficking), to test that the design carries over.
+- [ ] App on top: choose a typology, edit the assumptions, see the maximum and the plan.
+- [ ] Repeated episodes over 90 days with several accounts and senders.
+- [x] New and dormant account rules (as an account status, not a date).
+- [ ] First-time payee rule: needs payees in the model.
 - [ ] Existing account with ordinary activity going on during the episode.
 - [ ] Read the full text of the AMLA guidelines and the FinCEN proposal (only search extracts seen so far).

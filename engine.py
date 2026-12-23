@@ -23,6 +23,8 @@ class Txn:
     day: int            # 0 = 1 January
     channel: str        # HR, FW, DOM, CASH, ELEC, HRIN
     amount_cents: int
+    account: int = 1    # which of the customer's accounts
+    sender: int = 0     # who sent an electronic credit (0 = not known)
 
     @property
     def month(self):
@@ -90,6 +92,11 @@ def evaluate(rules, txns, history, ctr_avoid=True):
             if day_tot.get(("CASH", d), 0) >= CTR_LIMIT * 100:
                 issues.append(f"cash of {day_tot[('CASH', d)] / 100:,.2f} on day {d + 1} reaches the CTR limit")
 
+    credits = {}
+    for t in txns:
+        if t.channel == "ELEC":
+            credits.setdefault(t.day, []).append(t)
+
     alerts, escapes = [], {}
     for r in rules:
         esc = escapes.setdefault(r["id"], {})
@@ -136,6 +143,17 @@ def evaluate(rules, txns, history, ctr_avoid=True):
                 src, dst = tot(r["src"], days, h), tot(r["dst"], days, h)
                 conds = {f"{r[r['x_on']]} total <= {r['X']:,}": tot(r[r["x_on"]], days, h) > r["X"],
                          f"{r['dst']} < {r['p']:.0%} of {r['src']}": dst >= r["p"] * src}
+            elif ty in ("sender_count", "sender_share"):  # electronic credits, by sender
+                by = {}
+                for d in days:
+                    for t in credits.get(d, []):
+                        by[t.sender] = by.get(t.sender, 0) + t.amount_cents
+                total = sum(by.values())
+                conds = {f"electronic credits <= {r['X']:,}": total > r["X"] * 100}
+                if ty == "sender_count":
+                    conds[f"senders < {r['k']}"] = len(by) >= r["k"]
+                else:
+                    conds[f"largest sender <= {r['p']:.0%}"] = max(by.values(), default=0) > r["p"] * total
             else:
                 raise ValueError(ty)
             if all(conds.values()):
@@ -144,3 +162,14 @@ def evaluate(rules, txns, history, ctr_avoid=True):
                 label = next(k for k, v in conds.items() if not v)
                 esc.setdefault(label, []).append(key)
     return alerts, escapes, issues
+
+
+def evaluate_scoped(rules, txns, history):
+    """Rules with a scope: "account" rules see one account at a time, "customer" rules see them all.
+    Returns (rule id, period, account or "customer") for every alert, and the daily cash issues."""
+    alerts = []
+    for a in sorted({t.account for t in txns}):
+        found = evaluate([r for r in rules if r["scope"] == "account"], [t for t in txns if t.account == a], history)[0]
+        alerts += [(i, p, a) for i, p in found]
+    found, _, issues = evaluate([r for r in rules if r["scope"] == "customer"], txns, history)
+    return alerts + [(i, p, "customer") for i, p in found], issues

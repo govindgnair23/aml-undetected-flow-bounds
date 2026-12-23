@@ -1,0 +1,87 @@
+# Money mule typology. Everything the answer rests on is in this file: change a value and rerun.
+# All thresholds are illustrative.
+name = "Money mule"
+question = "How much can pass through one customer, in and out again inside the window, with no alert?"
+
+[assumptions]
+window_days = 5              # an episode: money arrives and leaves inside this many days, arrival day included
+accounts = 3                 # accounts the customer holds
+sender_limit = 2500          # most one sender pays in, dollars per episode, electronic credits only (0 = no limit)
+own_transfers = true         # money can move between the customer's own accounts, and the rules ignore those transfers
+account_status = "established"  # "established", "new" or "dormant"
+funding = ["electronic", "cash"]
+# Customer limits (inflow, cash, number of transactions in any 30 days) come from library.py. To override:
+# [limits.Retail]
+# in_cap = 30000
+
+# Rules. scope = "account" checks each account separately; "customer" checks the total over all accounts.
+# An id alone takes the rule and its thresholds from library.py. X is a dollar floor per segment.
+[[rules]]
+id = "R05"
+scope = "account"
+[[rules]]
+id = "R07"
+scope = "account"
+[[rules]]
+id = "R09"
+scope = "account"
+[[rules]]
+id = "R10"
+scope = "account"
+[[rules]]
+id = "R12"
+scope = "account"
+[[rules]]
+id = "R13"
+scope = "account"
+[[rules]]
+id = "R15"
+scope = "account"
+[[rules]]
+id = "R17"
+scope = "account"
+
+# Mule-specific rules that library.py does not have.
+[[rules]]
+id = "M01"
+name = "Many senders (7 days)"
+type = "sender_count"        # total electronic credits > X and at least k different senders
+window = 7
+k = 6                        # more than 5 senders
+X = { Retail = 5000, "Small business" = 37500, "High net worth" = 125000 }
+scope = "customer"
+added = true
+[[rules]]
+id = "M02"
+name = "Dominant sender (7 days)"
+type = "sender_share"        # total electronic credits > X and one sender above p of them
+window = 7
+p = 0.25
+X = { Retail = 5000, "Small business" = 37500, "High net worth" = 125000 }
+scope = "customer"
+added = true
+[[rules]]
+id = "M03"
+name = "Pass-through at a lower share (7 days)"
+type = "flow_through"        # outflow > X and at least p of inflow
+src = "IN"
+dst = "OUT"
+x_on = "dst"
+window = 7
+p = 0.5
+X = { Retail = 10000, "Small business" = 75000, "High net worth" = 250000 }
+scope = "customer"
+added = true
+[[rules]]
+id = "M04"
+name = "Pass-through on a new or dormant account (7 days)"
+type = "flow_through"
+src = "IN"
+dst = "OUT"
+x_on = "dst"
+window = 7
+p = 0.5
+X = { Retail = 3000, "Small business" = 20000, "High net worth" = 75000 }
+scope = "customer"
+applies_to = ["new", "dormant"]
+added = true
