@@ -56,3 +56,11 @@
       small checker verifies it without the solver.
 - [ ] Lean: prove once that the relaxations are valid, check certificates against a Lean specification of
       the rules, and start with the toy structuring library.
+
+## Typologies (`mule.py`)
+- [x] Money mule, one account: X-day episode and 90 days, inherent against residual, value of each rule.
+- [ ] Several accounts held by one customer: rules run per account against rules run per customer.
+- [ ] Missing mule rules (new account, dormant account, number of senders, first-time payee): need account
+      dates and counterparties in the model.
+- [ ] Existing account with ordinary activity going on during the episode.
+- [ ] Read the full text of the AMLA guidelines and the FinCEN proposal (only search extracts seen so far).

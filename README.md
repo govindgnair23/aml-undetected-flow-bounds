@@ -15,6 +15,7 @@ table. Each headline witness plan, as dated transactions, is in [`witness/`](wit
 | `engine.py` | Independent rule engine that replays a witness transaction by transaction |
 | `run.py` | Runs all segments, questions, schedules and sensitivity analyses, and writes `report.md` and `witness/` |
 | `signoff.py` | Writes `RULES.md`: each rule's wording beside the model's reading, its schedule and the days it never looks at |
+| `mule.py` | Money mule typology: the most that can pass through one account within X days, unalerted. Writes `mule_report.md`; try `--window 7` or `--rules R05,R15` |
 | `lean/` | Lean pilot: machine-checked soundness and tightness for a toy library (see `lean/README.md`) |
 
 ```bash
