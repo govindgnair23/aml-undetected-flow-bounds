@@ -147,14 +147,16 @@ def evaluate(rules, txns, history, ctr_avoid=True, months=None):
                 src, dst = tot(r["src"], days, h), tot(r["dst"], days, h)
                 conds = {f"{r[r['x_on']]} total <= {r['X']:,}": tot(r[r["x_on"]], days, h) > r["X"],
                          f"{r['dst']} < {r['p']:.0%} of {r['src']}": dst >= r["p"] * src}
-            elif ty in ("sender_count", "sender_share"):  # electronic credits, by sender
+            elif ty in ("sender_count", "sender_share", "sender_total"):  # electronic credits, by sender
                 by = {}
                 for d in days:
                     for t in credits.get(d, []):
                         by[t.sender] = by.get(t.sender, 0) + t.amount_cents
                 total = sum(by.values())
                 conds = {f"electronic credits <= {r['X']:,}": total > r["X"] * 100}
-                if ty == "sender_count":
+                if ty == "sender_total":
+                    conds = {f"every sender <= {r['X']:,}": max(by.values(), default=0) > r["X"] * 100}
+                elif ty == "sender_count":
                     conds[f"senders < {r['k']}"] = len(by) >= r["k"]
                 else:
                     conds[f"largest sender <= {r['p']:.0%}"] = max(by.values(), default=0) > r["p"] * total

@@ -66,7 +66,10 @@
 - [ ] Forced labour as its own file (payroll, wages, recruitment fees).
 - [ ] Linked customers: several people's accounts feeding one person.
 - [ ] Genuine business in the same accounts, which can hide more.
-- [ ] App on top: choose a typology, edit the assumptions, see the maximum and the plan.
+- [x] App on top: choose a typology, edit the assumptions, pick scenarios, see the maximum and the plan.
+- [ ] Describe a scenario in words and have an agent write it. It should output the dict `scenarios.clean()`
+      accepts, show the `describe()` sentence for confirmation, and say so when the wording has no matching type.
+- [ ] Save and share setups between sessions.
 - [ ] Repeated episodes over 90 days with several accounts and senders.
 - [x] New and dormant account rules (as an account status, not a date).
 - [ ] First-time payee rule: needs payees in the model.

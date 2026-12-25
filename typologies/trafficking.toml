@@ -105,6 +105,40 @@ scope = "customer"
 added = true
 basis = "Deposits followed rapidly by withdrawals, bill payments or transfers: [FINTRAC, Jul 2021](https://fintrac-canafe.canada.ca/intel/operation/oai-hts-2021-eng)"
 
+# Optional scenarios: offered in the app, off unless switched on (--with T06 on the command line).
+[[rules]]
+id = "T06"
+name = "Large total from one payer (30 days)"
+type = "sender_total"
+window = 30
+X = { Retail = 600, "Small business" = 600 }
+scope = "customer"
+optional = true
+[[rules]]
+id = "T07"
+name = "Cash in, then payments out (7 days)"
+type = "flow_through"
+src = "CASH"
+dst = "OUT"
+x_on = "src"
+window = 7
+p = 0.5
+X = { Retail = 2500, "Small business" = 12500 }
+scope = "customer"
+optional = true
+basis = "Cash deposited at ATMs, then quickly transferred: FinCEN, May 2026"
+[[rules]]
+id = "T08"
+name = "Frequent payments out (30 days)"
+type = "amount_count"
+grp = "OUT"
+window = 30
+k = 10
+X = { Retail = 5000, "Small business" = 25000 }
+scope = "customer"
+optional = true
+basis = "Funds then sent on by P2P: FinCEN, May 2026"
+
 [[missing]]
 name = "Time of day"
 needs = "Transaction time"

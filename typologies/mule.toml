@@ -89,3 +89,48 @@ X = { Retail = 3000, "Small business" = 20000, "High net worth" = 75000 }
 scope = "customer"
 applies_to = ["new", "dormant"]
 added = true
+
+# Optional scenarios: offered in the app, off unless switched on (--with M05 on the command line).
+[[rules]]
+id = "M05"
+name = "Large total from one sender (7 days)"
+type = "sender_total"        # one sender's electronic credits > X. Forces the money to come from many senders
+window = 7
+X = { Retail = 1500, "Small business" = 2000, "High net worth" = 2000 }
+scope = "customer"
+optional = true
+[[rules]]
+id = "M06"
+name = "Fast pass-through (3 days)"
+type = "flow_through"
+src = "IN"
+dst = "OUT"
+x_on = "dst"
+window = 3
+p = 0.8
+X = { Retail = 5000, "Small business" = 37500, "High net worth" = 125000 }
+scope = "customer"
+optional = true
+[[rules]]
+id = "M07"
+name = "Frequent electronic credits (7 days)"
+type = "amount_count"
+grp = "ELEC"
+window = 7
+k = 8
+X = { Retail = 5000, "Small business" = 37500, "High net worth" = 125000 }
+scope = "customer"
+optional = true
+[[rules]]
+id = "M08"
+name = "Cash in, then payments out (7 days)"
+type = "flow_through"
+src = "CASH"
+dst = "OUT"
+x_on = "src"
+window = 7
+p = 0.5
+X = { Retail = 3000, "Small business" = 15000, "High net worth" = 15000 }
+scope = "customer"
+optional = true
+basis = "Cash deposited and immediately sent to third parties: UKFIU SARs in Action 31, Apr 2025"

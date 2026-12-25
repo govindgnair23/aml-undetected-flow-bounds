@@ -15,6 +15,8 @@ table. Each headline witness plan, as dated transactions, is in [`witness/`](wit
 | `engine.py` | Independent rule engine that replays a witness transaction by transaction |
 | `run.py` | Runs all segments, questions, schedules and sensitivity analyses, and writes `report.md` and `witness/` |
 | `signoff.py` | Writes `RULES.md`: each rule's wording beside the model's reading, its schedule and the days it never looks at |
+| `app.py`, `app/` | Local web app: choose a typology, edit its assumptions, pick scenarios from its library, see the maximum, a pattern that achieves it, and which scenarios matter |
+| `scenarios.py` | Scenarios as structured data: checks one, and says it in plain English |
 | `typology.py` | One optimiser for any typology. Reads a file of explicit assumptions and rules (`typologies/mule.toml`): accounts, limit per sender, episode length, rules per account or per customer. So far: money mules (`mule.toml`, one episode of a few days) and human trafficking, sexual exploitation proceeds (`trafficking.toml`, a pattern repeated every month). Results in `typologies/mule_report.md` and `typologies/trafficking_report.md`; for a quick answer, `python3 typology.py typologies/mule.toml --ask --set sender_limit=5000` |
 | `mule.py` | First mule version, one account and no senders, but also covers 90 days: the most that can pass through one account within X days, unalerted. Writes `mule_report.md`; try `--window 7` or `--rules R05,R15` |
 | `lean/` | Lean pilot: machine-checked soundness and tightness for a toy library (see `lean/README.md`) |
@@ -22,6 +24,20 @@ table. Each headline witness plan, as dated transactions, is in [`witness/`](wit
 ```bash
 pip install -r requirements.txt
 ```
+
+To use the app, then open http://127.0.0.1:8765 (it listens on your computer only):
+
+```bash
+python3 app.py
+```
+
+To test it:
+
+```bash
+python3 test_app.py
+```
+
+To rebuild the published tables:
 
 ```bash
 python3 signoff.py

@@ -36,15 +36,18 @@ NO_HISTORY = {c: [0, 0, 0] for c in CHANNELS}  # the episode starts after a quie
 # credit from each sender. "distinct": every credit has its own sender. "full": credits are
 # capped at an even split of the sender limit, so every sender can reach it.
 PATTERNS = ("free", "full", "same", "distinct")
-SENDER_RULES = ("sender_count", "sender_share")
+SENDER_RULES = ("sender_count", "sender_share", "sender_total")
 KNOWN = {"window_days", "accounts", "sender_limit", "own_transfers", "account_status", "funding"}
 OPTIONAL = {"repeats": False, "payment_limit": 0, "payments_per_day": 0}  # 0 = no limit
 VIEWS = {"all": "all", "part": "some stays", "received": "money received"}
 REPLAY = [30] * 4  # a repeating month is replayed four times; the first (start-up) month is judged separately
 
 
-def load(path):
-    spec = tomllib.load(open(path, "rb"))
+def load(path, optional=()):
+    """Read a typology file. Scenarios marked optional are left out unless their ids (or "all") are given."""
+    with open(path, "rb") as f:
+        spec = tomllib.load(f)
+    spec["rules"] = [r for r in spec["rules"] if not r.get("optional") or optional == "all" or r["id"] in optional]
     given = set(spec["assumptions"])
     if not KNOWN <= given or given - KNOWN - set(OPTIONAL):
         raise SystemExit(f"assumptions must be {sorted(KNOWN)}, and optionally {sorted(OPTIONAL)}")
@@ -66,6 +69,8 @@ def rules_for(spec, seg, status):
             raise SystemExit(f"{r['id']}: a repeating month needs windows of at most 30 days")
         if full["type"] in ("amount_growth", "amount_zscore") or {full.get(k) for k in ("grp", "num", "den")} & {"HR", "HRIN", "FW"}:
             raise SystemExit(f"{r['id']}: long-run and high-risk-country rules are not supported here")
+        if full["type"] == "sender_total" and full["scope"] != "customer":
+            raise SystemExit(f"{r['id']}: a limit on one sender's total is checked per customer only")
         out.append(full)
     return out
 
@@ -147,7 +152,8 @@ class EpisodeMILP(GridMILP):
                 P += self.S("IN", self.acct[q]) >= self.S("IN", self.acct[q + 1])
         self.largest = {"ELEC": min(one, cap) if one else cap, "CASH": cash, "CASHB": cash}  # biggest single payment
         for r in rules:
-            self._encode(r)
+            if r["type"] != "sender_total":  # solve() has turned these into a lower sender limit
+                self._encode(r)
         self.B = self.S("IN" if leaves == "received" else "OUT", I)
         P += (self.B - 1e-6 * self.S("IN", I) - 1e-3 * (self.N("IN", I) + self.N("OUT", I))) if lower else self.B
 
@@ -325,6 +331,9 @@ def pay_out(plan, rules, lim, a):
 
 def solve(rules, lim, a, leaves):
     """Bracket the most that moves through the customer: dict(lower, upper, plan)."""
+    totals = [r["X"] for r in rules if r["type"] == "sender_total"]
+    if totals:  # staying quiet means exactly this: no sender pays more than the lowest threshold
+        a = dict(a, sender_limit=min(totals + [a["sender_limit"]] * bool(a["sender_limit"])))
     starts = [MID] + ([31 - j for j in range(1, a["window_days"])] if any(r["window"] == "month" for r in rules) else [])
     if a["repeats"]:
         starts = [0]
@@ -415,9 +424,10 @@ def main():
     ap.add_argument("--ask", action="store_true", help="print one answer per segment instead of the report")
     ap.add_argument("--set", action="append", default=[], metavar="ASSUMPTION=VALUE")
     ap.add_argument("--without", default="", help="rule ids to switch off")
+    ap.add_argument("--with", dest="extra", default="", help="optional rule ids to switch on")
     ap.add_argument("--scope", choices=("account", "customer"), help="put every rule on this scope")
     a = ap.parse_args()
-    spec = load(a.typology)
+    spec = load(a.typology, a.extra.split(","))
     spec["assumptions"].update(parse_set(a.set, spec["assumptions"]))
     A = spec["assumptions"]
     if not ((A["window_days"] == 30 if A["repeats"] else 1 <= A["window_days"] <= 21) and A["accounts"] >= 1 and A["account_status"] in ("established", "new", "dormant")
