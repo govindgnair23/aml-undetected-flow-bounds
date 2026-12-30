@@ -1,5 +1,6 @@
 "use strict";
 let cat, setup, checked = [], result = null, each = null, busy = null, view = null, openScen = new Set(), error = "", runs = [], checkNo = 0;
+let helper = { ready: false }, words = "", turns = [], answer = "", proposal = null, asking = false, askError = "", askNo = 0;
 
 const $ = (s) => document.querySelector(s);
 /** Build an element. Text is always set as text, never as HTML. */
@@ -19,7 +20,17 @@ const money = (x) => "$" + Math.round(x).toLocaleString("en-US");
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const amount = (r) => r.error ? "failed" : r.exact ? money(r.upper) : `${money(r.lower)} – ${money(r.upper)}`;
 const typ = () => cat.typologies.find((t) => t.id === setup.typology);
-const defaults = (t, seg) => ({ typology: t.id, segment: seg, assumptions: clone(t.assumptions), limits: clone(t.segments[seg].limits), scenarios: clone(t.segments[seg].scenarios) });
+const defaults = (t, seg) => ({ typology: t.id, segment: seg, assumptions: clone(t.assumptions), limits: clone(t.segments[seg].limits), scenarios: [...clone(t.segments[seg].scenarios), ...custom(t.id, seg)] });
+const bare = ({ on, basis, source, words, ...r }) => r;
+/** Scenarios the user described are kept in this browser, per typology and segment. */
+const shelf = (t, seg) => `scenarios:${t}:${seg}`;
+function custom(t, seg) { try { const x = JSON.parse(localStorage.getItem(shelf(t, seg)) || "[]"); return Array.isArray(x) ? x.filter((s) => s && cat.types[s.type] && typeof s.id === "string") : []; } catch { return []; } }
+function keep(remove) {
+  const all = new Map(custom(setup.typology, setup.segment).map((s) => [s.id, s]));
+  setup.scenarios.filter((s) => s.source === "custom").forEach((s) => all.set(s.id, s));
+  if (remove) all.delete(remove);
+  try { localStorage.setItem(shelf(setup.typology, setup.segment), JSON.stringify([...all.values()])); } catch { /* storage is off: they last until reload */ }
+}
 
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -27,13 +38,14 @@ async function api(path, body) {
   if (!r.ok) throw new Error(j.error || "The app returned an error");
   return j;
 }
-const chosen = () => setup.scenarios.filter((s) => s.on).map(({ on, basis, source, ...r }) => r);
+const chosen = () => setup.scenarios.filter((s) => s.on).map(bare);
 const request = (extra) => ({ typology: setup.typology, segment: setup.segment, assumptions: setup.assumptions, limits: setup.limits, scenarios: chosen(), ...extra });
 const signature = () => JSON.stringify(request({}));
 
 /* ---------- setup ---------- */
 let timer;
 function changed(redraw) {
+  keep();
   if (redraw) drawSetup();
   drawResults();
   clearTimeout(timer);
@@ -42,7 +54,7 @@ function changed(redraw) {
 async function recheck() {
   const n = ++checkNo;
   try {
-    const all = setup.scenarios.map(({ on, basis, source, ...r }) => r);
+    const all = setup.scenarios.map(bare);
     const got = await api("/api/check", { ...request({}), scenarios: all });
     if (n !== checkNo) return;
     checked = got.scenarios; error = "";
@@ -85,7 +97,47 @@ function scenario(s, i) {
       s.window === "month" ? h("div", { class: "field" }, h("div", { class: "label" }, "Window"), "Calendar month") : numberField("Window", cat.params.window, s.window, (v) => { s.window = v; }),
       s.type === "sender_total" ? null : h("div", { class: "field" }, h("label", { for: id + "w" }, "Checked per"), h("select", { id: id + "w", onchange: (e) => { s.scope = e.target.value; changed(); } },
         ["account", "customer"].map((o) => h("option", { value: o, selected: s.scope === o }, o[0].toUpperCase() + o.slice(1)))))) : null,
-    open && s.basis ? basisNode(s.basis) : null);
+    open && s.basis ? basisNode(s.basis) : null,
+    open && s.source === "custom" ? h("div", { class: "basis" }, `Your words: “${s.words}” `, h("button", { class: "link small", onclick: () => { setup.scenarios.splice(i, 1); checked.splice(i, 1); openScen.delete(s.id); keep(s.id); changed(true); } }, "Remove")) : null);
+}
+/* ---------- describing a scenario in words ---------- */
+async function ask() {
+  if (answer.trim() && proposal && proposal.result === "question") turns.push([proposal.message, answer.trim()]);
+  const mine = ++askNo; asking = true; askError = ""; answer = ""; proposal = null; drawDescribe();
+  try { const p = await api("/api/describe", { ...request({}), text: words, turns }); if (mine === askNo) proposal = p; }
+  catch (e) { if (mine === askNo) askError = e.message; }
+  if (mine === askNo) { asking = false; drawDescribe(); }
+}
+function resetAsk() { askNo++; words = answer = askError = ""; turns = []; proposal = null; asking = false; }
+function addProposal() {
+  const used = new Set([...setup.scenarios, ...custom(setup.typology, setup.segment)].map((s) => s.id)); let n = 1;
+  while (used.has("U" + n)) n++;
+  setup.scenarios.push({ ...proposal.scenario, id: "U" + n, on: true, basis: "", source: "custom", words: [words.trim(), ...turns.map((t) => t[1])].join(" / ") });
+  checked[setup.scenarios.length - 1] = { text: proposal.text, problem: proposal.problem, note: proposal.note };
+  resetAsk(); changed(true); $("#s_U" + n).focus();
+}
+function drawDescribe() {
+  const el = $("#describe"); if (!el) return;
+  if (!helper.ready) {
+    el.replaceChildren(h("details", {}, h("summary", {}, "Describe a scenario in words (not set up)"),
+      h("p", { class: "small muted", style: "margin-top:8px" }, helper.reason || "", " Install the packages with ", h("code", {}, "pip install -r requirements-agent.txt"), ", then start the app with ", h("code", {}, "python3 app.py --model provider:model"), ". The README lists providers, including models that run on your own computer.")));
+    return;
+  }
+  const p = proposal, q = p && p.result === "question", list = (title, items) => items.length ? h("p", { class: "small", style: "margin-top:8px" }, h("strong", {}, title), items.join("; "), ".") : null;
+  const start = h("button", { disabled: asking || !words.trim(), onclick: () => { turns = []; ask(); } }, asking ? "Working…" : "Write the scenario");
+  const reply = h("input", { type: "text", id: "answer", value: answer, "aria-label": "Your answer", maxlength: 1000, oninput: (e) => { answer = e.target.value; }, onkeydown: (e) => { if (e.key === "Enter" && answer.trim()) ask(); } });
+  el.replaceChildren(...[h("h3", {}, h("label", { for: "words" }, "Describe a scenario in words")),
+    h("textarea", { id: "words", rows: 3, maxlength: 1000, value: words, disabled: asking, placeholder: "Example: alert when a customer receives more than $8,000 in a week from at least 4 senders", oninput: (e) => { words = e.target.value; start.disabled = !words.trim(); } }),
+    h("div", { class: "go", style: "margin-top:8px" }, start, h("span", { class: "muted small" }, `Your description is sent to ${helper.model}.`)),
+    askError ? h("p", { class: "alertbox", role: "alert", style: "margin-top:10px" }, askError) : null,
+    p ? h("div", { class: "notebox proposal", role: "status" },
+      q ? [h("p", {}, p.message), h("div", { class: "go", style: "margin-top:8px" }, reply, h("button", { onclick: () => { if (answer.trim()) ask(); } }, "Answer"))]
+        : p.result === "unsupported" ? [h("strong", {}, "This cannot be modelled as described"), h("p", {}, p.message)]
+          : [h("strong", {}, p.scenario.name), h("p", {}, p.text),
+            list("Not in your description, please check: ", p.unstated), list("In your description but not used: ", p.unused), list("The model assumed: ", p.assumed.map((s) => s.replace(/\.$/, ""))),
+            p.problem ? h("p", { class: "problem small", style: "margin-top:8px" }, p.problem) : p.note ? h("p", { class: "small", style: "margin-top:8px" }, p.note) : null,
+            h("div", { class: "go", style: "margin-top:10px" }, h("button", { class: "main", onclick: addProposal }, "Add scenario"), h("button", { onclick: () => { resetAsk(); drawDescribe(); } }, "Discard"))]) : null].filter(Boolean));
+  if (q) $("#answer").focus();
 }
 function fillScenario(i) {
   const row = $("#row_" + i), c = checked[i];
@@ -115,17 +167,20 @@ function drawSetup() {
       h("h3", {}, "Customer limits"), h("div", { class: "fields" }, Object.entries(cat.limits).map(([k, m]) => numberField(m.label, m, setup.limits[k], (v) => { setup.limits[k] = v; })))),
     h("div", { class: "panel" }, h("div", { class: "head" }, h("h2", {}, "Scenarios"), h("span", { class: "muted small", id: "count" })),
       h("p", { class: "muted small" }, "Thresholds are illustrative. Replace them with your own."),
+      h("div", { id: "describe" }),
+      list("Your scenarios", "", (s) => s.source === "custom"),
       list("Specific to this typology", "", (s) => s.source === "typology" && on.get(s.id).on),
       list("General scenarios that apply", "", (s) => s.source === "library" && on.get(s.id).on),
-      list("More scenarios to try", "Off by default.", (s) => !on.get(s.id).on),
+      list("More scenarios to try", "Off by default.", (s) => s.source !== "custom" && !on.get(s.id).on),
       t.missing.length ? h("details", {}, h("summary", {}, "Indicators not supported yet"), h("ul", { class: "small muted" }, t.missing.map((m) => h("li", {}, `${m.name}: needs ${m.needs.toLowerCase()}`)))) : null));
-  drawCount();
+  drawCount(); drawDescribe();
   setup.scenarios.forEach((s, i) => fillScenario(i));
   if (focus && $("#" + focus)) $("#" + focus).focus();
 }
 function pick(t, seg) {
   setup = defaults(t, seg); checked = []; result = each = null; error = ""; view = t.views.includes("part") ? "part" : t.views[0];
   if (busy) stop();
+  resetAsk();
   openScen.clear(); drawSetup(); drawResults(); recheck();
 }
 
@@ -242,7 +297,8 @@ function differences(s) {
   for (const k in s.assumptions) if (JSON.stringify(s.assumptions[k]) !== JSON.stringify(d.assumptions[k])) { const v = s.assumptions[k], m = cat.assumptions[k]; out.push(`${m.label}: ${m.unit === "$" ? (v ? money(v) : "no limit") : v === true ? "yes" : v === false ? "no" : Array.isArray(v) ? v.join(", ") : v}`); }
   for (const k in s.limits) if (s.limits[k] !== d.limits[k]) out.push(`${cat.limits[k].label}: ${s.limits[k].toLocaleString("en-US")}`);
   const off = [], add = [], edit = [];
-  s.scenarios.forEach((x, i) => { const b = d.scenarios[i]; if (x.on !== b.on) (x.on ? add : off).push(x.id); if (x.on && JSON.stringify({ ...x, on: 0 }) !== JSON.stringify({ ...b, on: 0 })) edit.push(x.id); });
+  const was = new Map(cat.typologies.find((x) => x.id === s.typology).segments[s.segment].scenarios.map((x) => [x.id, x]));
+  s.scenarios.forEach((x) => { const b = was.get(x.id); if (!b) { if (x.on) add.push(x.name); return; } if (x.on !== b.on) (x.on ? add : off).push(x.id); if (x.on && JSON.stringify({ ...x, on: 0 }) !== JSON.stringify({ ...b, on: 0 })) edit.push(x.id); });
   if (off.length) out.push("without " + off.join(", ")); if (add.length) out.push("with " + add.join(", ")); if (edit.length) out.push("edited " + edit.join(", "));
   return out.join("; ") || "Defaults";
 }
@@ -281,5 +337,6 @@ function drawResults() {
 
 (async () => {
   try { cat = await api("/api/catalogue"); } catch (e) { $("#results").textContent = "The app could not start: " + e.message; return; }
+  helper = await api("/api/agent").catch(() => helper);
   const t = cat.typologies[0]; pick(t, Object.keys(t.segments)[0]);
 })();

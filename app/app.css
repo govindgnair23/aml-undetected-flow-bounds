@@ -36,8 +36,11 @@ button.link { align-self: start; border: 0; background: none; padding: 0; min-he
 .fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px 18px; align-items: start; }
 .field label, .field .label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 4px; }
 .field small { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
-input[type="number"], select { width: 100%; background: var(--field); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; min-height: 34px; }
+input[type="number"], input[type="text"], textarea, select { width: 100%; background: var(--field); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; min-height: 34px; }
 .unit { display: flex; align-items: center; gap: 6px; color: var(--muted); } .unit input { color: var(--ink); min-width: 0; }
+textarea { font: inherit; resize: vertical; display: block; }
+.proposal { margin-top: 12px; } .proposal p { margin-top: 4px; } .go input[type="text"] { flex: 1; min-width: 160px; width: auto; }
+code { font-size: 12.5px; background: var(--note-bg); padding: 1px 5px; border-radius: 4px; }
 .checks { display: flex; gap: 14px; min-height: 34px; align-items: center; } .checks label { font-weight: 400; margin: 0; display: flex; gap: 6px; align-items: center; font-size: 15px; }
 .scen { border-top: 1px solid var(--line); padding: 11px 0; display: grid; grid-template-columns: 20px 1fr auto; gap: 2px 10px; }
 .scen > input { margin: 3px 0 0; width: 16px; height: 16px; }

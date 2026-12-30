@@ -1,0 +1,2 @@
+# Only needed to describe scenarios in words. For other providers add their extra, e.g. pydantic-ai-slim[mistral,groq]
+pydantic-ai-slim[openai,anthropic,google]>=2.85,<3

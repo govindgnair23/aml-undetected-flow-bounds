@@ -4,6 +4,7 @@
 
 Choose a typology, edit its assumptions, pick scenarios from its library, and see the most that can move
 without an alert. Listens on this computer only. Standard library plus the optimiser's own requirements.
+To describe scenarios in words as well, see agent.py:  python3 app.py --model provider:model
 """
 import argparse
 import datetime
@@ -15,6 +16,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import agent
 from library import YEAR
 from model import EXACT_TOL
 from scenarios import (ASSUMPTIONS, HERE, LIMITS, PARAMS, TYPES, clean, clean_assumptions, clean_limits, describe,
@@ -117,6 +119,24 @@ def work(run, jobs):
     run["state"] = "stopped" if waiting else "done"
 
 
+def describe_in_words(body):
+    """The agent's proposal for a described rule, with the sentence and warnings the user confirms it by."""
+    t, seg, a, lim, _ = read_setup({**body, "scenarios": []})
+    text, turns = body.get("text"), body.get("turns", [])
+    if not isinstance(text, str) or not 0 < len(text.strip()) <= agent.MAX_TEXT:
+        raise ValueError(f"Describe the scenario in at most {agent.MAX_TEXT:,} characters")
+    if not isinstance(turns, list) or len(turns) > 5 or not all(
+            isinstance(x, list) and len(x) == 2 and all(isinstance(s, str) and 0 < len(s) <= agent.MAX_TEXT for s in x) for x in turns):
+        raise ValueError("Start again with a fuller description")
+    try:
+        out = agent.translate(text.strip(), turns, t["name"])
+    except agent.AgentError as e:
+        raise ValueError(str(e))
+    if out["scenario"]:
+        out["text"], (out["problem"], out["note"]) = describe(out["scenario"]), notes(out["scenario"], a)
+    return out
+
+
 def status(rid):
     run = RUNS.get(rid)
     if not run:
@@ -159,6 +179,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, dict(typologies=list(CATALOGUE.values()), assumptions=ASSUMPTIONS, limits=LIMITS,
                                         params=PARAMS, types=TYPES, views=VIEWS, year=YEAR,
                                         day0=datetime.date(YEAR, 1, 1).isoformat()))
+        if self.path == "/api/agent":
+            return self.reply(200, agent.status())
         if self.path.startswith("/api/run/"):
             s = status(self.path[len("/api/run/"):])
             return self.reply(200, s) if s else self.reply(404, dict(error="unknown run"))
@@ -176,6 +198,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("expected an object")
             if self.path == "/api/check":
                 return self.reply(200, check(body))
+            if self.path == "/api/describe":
+                return self.reply(200, describe_in_words(body))
             if self.path == "/api/run":
                 return self.reply(200, start(body))
             if self.path == "/api/stop":
@@ -194,7 +218,11 @@ def serve(port):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
-    server = serve(ap.parse_args().port)
+    ap.add_argument("--model", help="language model for describing scenarios, as provider:model (or set AML_MODEL)")
+    args = ap.parse_args()
+    if args.model:
+        os.environ["AML_MODEL"] = args.model
+    server = serve(args.port)
     print(f"Open http://127.0.0.1:{server.server_address[1]}  (Ctrl+C to stop)", flush=True)
     try:
         server.serve_forever()

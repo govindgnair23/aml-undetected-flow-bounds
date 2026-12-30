@@ -67,8 +67,9 @@
 - [ ] Linked customers: several people's accounts feeding one person.
 - [ ] Genuine business in the same accounts, which can hide more.
 - [x] App on top: choose a typology, edit the assumptions, pick scenarios, see the maximum and the plan.
-- [ ] Describe a scenario in words and have an agent write it. It should output the dict `scenarios.clean()`
-      accepts, show the `describe()` sentence for confirmation, and say so when the wording has no matching type.
+- [x] Describe a scenario in words and have an agent write it, with any language model (`agent.py`).
+- [ ] New kinds of scenario from a description. The agent only picks among the six kinds the optimiser has; anything
+      else is refused, and each new kind needs its own constraint, relaxation and replay.
 - [ ] Save and share setups between sessions.
 - [ ] Repeated episodes over 90 days with several accounts and senders.
 - [x] New and dormant account rules (as an account status, not a date).

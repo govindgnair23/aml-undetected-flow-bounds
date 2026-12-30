@@ -17,6 +17,8 @@ table. Each headline witness plan, as dated transactions, is in [`witness/`](wit
 | `signoff.py` | Writes `RULES.md`: each rule's wording beside the model's reading, its schedule and the days it never looks at |
 | `app.py`, `app/` | Local web app: choose a typology, edit its assumptions, pick scenarios from its library, see the maximum, a pattern that achieves it, and which scenarios matter |
 | `scenarios.py` | Scenarios as structured data: checks one, and says it in plain English |
+| `agent.py` | Turns a rule described in words into one of those scenarios, with any language model (built on the open-source Pydantic AI) |
+| `eval_agent.py` | Scores a language model on 18 rule descriptions, including ones it should ask about or refuse |
 | `typology.py` | One optimiser for any typology. Reads a file of explicit assumptions and rules (`typologies/mule.toml`): accounts, limit per sender, episode length, rules per account or per customer. So far: money mules (`mule.toml`, one episode of a few days) and human trafficking, sexual exploitation proceeds (`trafficking.toml`, a pattern repeated every month). Results in `typologies/mule_report.md` and `typologies/trafficking_report.md`; for a quick answer, `python3 typology.py typologies/mule.toml --ask --set sender_limit=5000` |
 | `mule.py` | First mule version, one account and no senders, but also covers 90 days: the most that can pass through one account within X days, unalerted. Writes `mule_report.md`; try `--window 7` or `--rules R05,R15` |
 | `lean/` | Lean pilot: machine-checked soundness and tightness for a toy library (see `lean/README.md`) |
@@ -35,6 +37,49 @@ To test it:
 
 ```bash
 python3 test_app.py
+```
+
+### Describing scenarios in words
+
+Optional. It needs extra packages and a language model of your choice, named `provider:model`:
+
+```bash
+pip install -r requirements-agent.txt
+```
+
+```bash
+python3 app.py --model provider:model
+```
+
+| Model from | `--model` | Also set |
+|---|---|---|
+| OpenAI | `openai:<model>` | `OPENAI_API_KEY` |
+| Anthropic | `anthropic:<model>` | `ANTHROPIC_API_KEY` |
+| Google | `google:<model>` | `GOOGLE_API_KEY` |
+| Your own computer, through Ollama | `ollama:<model>` | nothing |
+| Any service with an OpenAI-compatible API | `openai-chat:<model>` | `OPENAI_BASE_URL`, and `OPENAI_API_KEY` (any text if it needs none) |
+
+Other providers Pydantic AI supports work too; install their extra, for example `pydantic-ai-slim[mistral]`.
+If a model cannot call tools, set `AML_OUTPUT=prompted`. If it is slow, raise `AML_SECONDS` (default 120).
+
+The model only proposes. Code checks the proposal and sends mistakes back to it, the app shows the result as a plain
+sentence, and a check that uses no model lists every number you did not say and every number you said that was not
+used. Nothing is added until you confirm. It also compares money in
+with money out. It cannot catch every misreading, so read the sentence. Your description, your answers and the typology's name are sent to the model's provider;
+limits, assumptions and results are not. Scenarios you add are kept in your browser.
+
+Choose a capable model. A small open one (Qwen2.5 7B, compressed to 4 bits, `AML_OUTPUT=prompted`) got 7 of the 18
+test descriptions right; its other answers were mostly needless questions, and four were wrong scenarios. Hosted
+models have not been scored yet. Before relying on a model, score it (this uses your key):
+
+```bash
+AML_MODEL=provider:model python3 eval_agent.py
+```
+
+To test the agent's code without a model:
+
+```bash
+python3 test_agent.py
 ```
 
 To rebuild the published tables:
